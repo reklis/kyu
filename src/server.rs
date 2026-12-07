@@ -406,28 +406,23 @@ impl Broker {
     /// Applies operations in order, without atomicity: consecutive operations
     /// on the same shard share one lock acquisition, and consecutive ACKs/NACKs
     /// defer refilling until the end of the run.
-    fn apply_batch(&self, conn: ConnId, ops: Vec<Op>) -> Result<Option<Throttle>, Fatal> {
+    fn apply_batch(
+        &self,
+        conn: ConnId,
+        ops: &mut Vec<Op>,
+        refills: &mut Vec<Str>,
+    ) -> Result<Option<Throttle>, Fatal> {
         let mut throttle = None;
-        let mut ops = ops
-            .into_iter()
-            .map(|op| (self.op_shard(&op), op))
-            .peekable();
+        let mut ops = ops.drain(..).map(|op| (self.op_shard(&op), op)).peekable();
         while let Some((shard, first)) = ops.next() {
             let mut sh = self.lock(shard);
-            let mut refills = Vec::new();
-            let res = sh.run_batched(&self.flow, conn, first, &mut refills, &mut throttle);
-            if res.is_ok() {
-                while let Some((_, op)) = ops.next_if(|(s, _)| *s == shard) {
-                    if let Err(e) =
-                        sh.run_batched(&self.flow, conn, op, &mut refills, &mut throttle)
-                    {
-                        sh.drain_refills(&self.flow, conn, &mut refills);
-                        return Err(e);
-                    }
-                }
-            }
-            sh.drain_refills(&self.flow, conn, &mut refills);
-            res?;
+            let result = std::iter::once(first)
+                .chain(std::iter::from_fn(|| {
+                    ops.next_if(|(s, _)| *s == shard).map(|(_, op)| op)
+                }))
+                .try_for_each(|op| sh.run_batched(&self.flow, conn, op, refills, &mut throttle));
+            sh.drain_refills(&self.flow, conn, refills);
+            result?;
         }
         Ok(throttle)
     }
@@ -687,8 +682,13 @@ impl Shard {
 
     /// Gives a subscriber that gained room as much as it can now take.
     fn refill(&mut self, flow: &FlowLimits, conn: ConnId, sub_id: &Str) {
-        let (index, seq) = (self.index, &mut self.seq);
-        let Some(c) = self.conns.get_mut(&conn) else {
+        let Shard {
+            index,
+            conns,
+            destinations,
+            seq,
+        } = self;
+        let Some(c) = conns.get_mut(&conn) else {
             return;
         };
         let Some(sub) = c.subs.get_mut(sub_id.as_str()) else {
@@ -697,11 +697,10 @@ impl Shard {
         if is_topic(&sub.destination) {
             while !sub.backlog.is_empty() && can_take(flow, &c.handle, sub) {
                 let msg = sub.backlog.pop_front().unwrap();
-                deliver_sub(index, seq, &c.handle, &mut c.ack_index, sub_id, sub, msg);
+                deliver_sub(*index, seq, &c.handle, &mut c.ack_index, sub_id, sub, msg);
             }
-        } else {
-            let dest = sub.destination.clone();
-            self.dispatch(flow, &dest);
+        } else if let Some(dest) = destinations.get_mut(sub.destination.as_str()) {
+            dispatch_dest(*index, seq, flow, conns, dest);
         }
     }
 
@@ -713,7 +712,9 @@ impl Shard {
         let sub_id = c.ack_index.remove(&seq)?;
         let sub = c.subs.get_mut(sub_id.as_str())?;
         match sub.ack {
-            AckMode::Client => {
+            // When ACKs arrive in order, cumulative mode often settles just
+            // one message. Don't split and rebuild the tree for that case.
+            AckMode::Client if sub.unacked.first_key_value().is_some_and(|(&s, _)| s < seq) => {
                 let later = sub.unacked.split_off(&(seq + 1));
                 let settled = std::mem::replace(&mut sub.unacked, later);
                 for earlier in settled.keys() {
@@ -882,8 +883,10 @@ struct Session {
     transactions: HashMap<String, Vec<Op>>,
     /// Set while a queue this connection sent to is full.
     throttle: Option<Throttle>,
-    /// Non-transactional SENDs read but not yet applied (see `burst`).
+    /// Non-transactional operations read but not yet applied (see `burst`).
     batch: Vec<Op>,
+    /// Scratch space for the subscriptions to refill after batched ACKs.
+    refills: Vec<Str>,
 }
 
 enum Flow {
@@ -907,6 +910,7 @@ impl Session {
             subs: HashMap::default(),
             messages: 0,
             batch: Vec::new(),
+            refills: Vec::new(),
         };
         (session, rx)
     }
@@ -1084,8 +1088,11 @@ impl Session {
         if self.batch.is_empty() {
             return Ok(());
         }
-        let ops = std::mem::take(&mut self.batch);
-        if let Some(t) = self.broker.apply_batch(self.handle.id, ops)? {
+        // Drain rather than take the buffers so the next burst can reuse them.
+        if let Some(t) =
+            self.broker
+                .apply_batch(self.handle.id, &mut self.batch, &mut self.refills)?
+        {
             self.throttle = Some(t);
         }
         Ok(())

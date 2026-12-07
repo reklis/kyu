@@ -1180,6 +1180,25 @@ async fn cumulative_ack_frees_all_covered_credit() {
 }
 
 #[tokio::test]
+async fn cumulative_ack_of_oldest_frees_only_its_credit() {
+    let addr = start_server(flow(|c| c.prefetch = 2)).await;
+    let mut c = Conn::connect(addr).await;
+    c.subscribe("0", "/queue/pfc-oldest", "client").await;
+    let mut p = Conn::connect(addr).await;
+    for i in 0..4 {
+        p.publish("/queue/pfc-oldest", &i.to_string()).await;
+    }
+    let ms = receive_bodies(&mut c, 2).await;
+
+    c.send(ack(&ms[0])).await;
+    assert_eq!(body(&c.expect_command(Command::Message).await), "2");
+    c.expect_nothing().await;
+
+    c.send(ack(&ms[1])).await;
+    assert_eq!(body(&c.expect_command(Command::Message).await), "3");
+}
+
+#[tokio::test]
 async fn busy_consumers_are_skipped() {
     let addr = start_server(flow(|c| c.prefetch = 2)).await;
     let mut a = Conn::connect(addr).await;
@@ -1410,6 +1429,24 @@ async fn producer_cannot_override_server_message_headers() {
     assert_ne!(ack, "fake");
     c.send_with_receipt(Frame::new(Command::Ack).with_header("id", &ack), "acked")
         .await;
+}
+
+#[tokio::test]
+async fn pipelined_acks_stop_at_the_first_invalid_ack() {
+    let addr = start_default_server().await;
+    let dest = "/queue/pipelined-acks";
+    let mut c = Conn::connect(addr).await;
+    c.subscribe("s", dest, "client-individual").await;
+    c.publish(dest, "settled").await;
+    c.publish(dest, "redelivered").await;
+    let ms = receive_bodies(&mut c, 2).await;
+    let first = ms[0].header("ack").unwrap();
+    let second = ms[1].header("ack").unwrap();
+    let wire = format!("ACK\nid:{first}\n\n\0ACK\nid:{first}\n\n\0ACK\nid:{second}\n\n\0");
+    c.send_raw(wire.as_bytes()).await;
+    c.expect_error_and_close().await;
+
+    assert_eq!(remaining_bodies(addr, dest).await, ["redelivered"]);
 }
 
 #[tokio::test]

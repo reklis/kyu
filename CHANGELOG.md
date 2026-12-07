@@ -4,6 +4,17 @@ All notable changes to kyu are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/); before 1.0, minor versions may
 change the public API.
 
+## Unreleased
+
+### Performance
+
+- Reuse broker operation and acknowledgement refill buffers across bursts,
+  refill queues without copying destination names, and skip splitting the
+  unacknowledged-message tree when a cumulative ACK settles only its oldest
+  message.
+- Measure queue throughput through the last delivery rather than including
+  consumer timeouts and disconnects in the load test.
+
 ## 0.1.2 (2026-11-25)
 
 ### Performance

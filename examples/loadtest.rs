@@ -31,7 +31,7 @@ use kyu::client::{AckMode, Client, ConnectOptions, OutgoingMessage};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use kyu::server::{Server, ServerConfig};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinSet;
 
 static RUN: AtomicU64 = AtomicU64::new(0);
@@ -117,7 +117,9 @@ async fn queue(
     let dest = format!("/queue/{}", unique("bench"));
     let epoch = Instant::now();
     let received = Arc::new(AtomicU64::new(0));
-    let lat = Arc::new(Mutex::new(Latencies::default()));
+    let finished = Arc::new(Notify::new());
+    let per = total / producers as u64;
+    let n = per * producers as u64;
 
     let mut cons = JoinSet::new();
     let mut subs = Vec::new();
@@ -126,32 +128,38 @@ async fn queue(
         let sub = c.subscribe(&dest, ack).await.unwrap();
         subs.push((c, sub));
     }
+    let body = bytes::Bytes::from(vec![b'x'; size]);
+    let start = Instant::now();
     for (c, mut sub) in subs {
         let received = received.clone();
-        let lat = lat.clone();
+        let finished = finished.clone();
+        // Register before spawning: even a late consumer sees notify_waiters.
+        let done = finished.clone().notified_owned();
         cons.spawn(async move {
             let mut local = Vec::new();
-            while received.load(Ordering::Relaxed) < total {
-                let Ok(Some(m)) =
-                    tokio::time::timeout(Duration::from_millis(500), sub.recv()).await
-                else {
-                    continue;
-                };
-                let sent: u64 = m.header("x-t").unwrap().parse().unwrap();
-                local.push(epoch.elapsed().as_nanos() as u64 - sent);
-                if ack != AckMode::Auto {
-                    c.ack(&m).await.unwrap();
+            let elapsed = tokio::select! {
+                () = done => None,
+                elapsed = async {
+                    loop {
+                        let m = sub.recv().await.expect("subscription closed during load test");
+                        let sent: u64 = m.header("x-t").unwrap().parse().unwrap();
+                        local.push(epoch.elapsed().as_nanos() as u64 - sent);
+                        if ack != AckMode::Auto {
+                            c.ack(&m).await.unwrap();
+                        }
+                        if received.fetch_add(1, Ordering::Relaxed) + 1 == n {
+                            return start.elapsed();
+                        }
+                    }
+                } => {
+                    finished.notify_waiters();
+                    Some(elapsed)
                 }
-                received.fetch_add(1, Ordering::Relaxed);
-            }
-            lat.lock().await.0.extend(local);
+            };
             c.disconnect().await.ok();
+            (local, elapsed)
         });
     }
-
-    let body = bytes::Bytes::from(vec![b'x'; size]);
-    let per = total / producers as u64;
-    let start = Instant::now();
     let mut prods = JoinSet::new();
     for _ in 0..producers {
         let dest = dest.clone();
@@ -173,17 +181,21 @@ async fn queue(
     }
     prods.join_all().await;
     let sent_in = start.elapsed();
-    cons.join_all().await;
-    let elapsed = start.elapsed();
+    let mut lat = Latencies::default();
+    let mut elapsed = None;
+    for (local, completed) in cons.join_all().await {
+        lat.0.extend(local);
+        elapsed = elapsed.or(completed);
+    }
+    let elapsed = elapsed.expect("not all messages were delivered");
 
-    let n = per * producers as u64;
     println!(
         "  {producers:>3}P x {consumers:>3}C  {size:>6}B  {:<17}  send {:>7}/s  deliver {:>7}/s  {:>8.1} MB/s   {}",
         format!("{ack:?}"),
         human(rate(n, sent_in)),
         human(rate(n, elapsed)),
         rate(n * size as u64, elapsed) / 1e6,
-        lat.lock().await.report()
+        lat.report()
     );
 }
 

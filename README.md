@@ -260,6 +260,57 @@ devbox run loadtest            # kyu only, server in-process
 devbox run loadtest -- fanout  # one scenario
 ```
 
+### Allocator comparison
+
+A separate Linux loopback run used the same mimalloc load generator for all
+three servers, with six disjoint physical cores for each process. These are
+medians of five runs on the Ryzen AI 9 HX 370, before the broker allocation
+changes. Throughput is deliveries per second.
+
+| Scenario | glibc 2.42 | mimalloc 0.1.52¹ | jemalloc (`tikv-jemallocator` 0.8.0) |
+|---|---:|---:|---:|
+| Sequential RTT (p50 / p99) | 25.5 / 72.2 µs | 27.4 / 48.4 µs | 24.2 / 42.8 µs |
+| Queue 16×16, 128 B, auto ACK | 682k | 873k | 869k |
+| Queue 4×4, 128 B, individual ACK | 375k | 610k | 547k |
+| 16 independent queues | 826k | 864k | 1.08M |
+| 1,000 queues, 32 producers | 828k | 1.07M | 673k |
+
+¹ Rust crate version. Jemalloc used a test-only server build. No allocator
+won every workload, so mimalloc remains the default. In a separate `perf`
+run of `ack`, allocator symbols appeared in about 13% of sampled userspace
+stacks with glibc and less than 1% with mimalloc. This does not measure time
+spent blocked on allocator locks.
+
+For allocator comparisons, run `loadtest` against a separate `kyu-server`
+process. Build the load generator once with `cargo build --release --example
+loadtest` and keep it unchanged. Use `cargo build --release --bin kyu-server`
+for mimalloc, or add `--no-default-features` for the system allocator (glibc on
+this test machine). Restart the broker for each repetition and run
+`target/release/examples/loadtest --addr 127.0.0.1:61613 rtt queue destinations ack`
+against it. Pin the two processes to disjoint physical cores with `taskset`
+and alternate the allocator run order across repetitions.
+
+Compare delivery rates at a fixed payload size and report both p50 and p99
+RTT. Queue throughput stops at the last delivery (after the client sends the
+last ACK for acknowledged queues); it does not include consumer disconnects.
+The broker can allocate a message in a producer task and release it in a
+subscriber task, so a codec microbenchmark alone won't capture the cross-thread
+costs described in [the Dial9 allocator article](https://dial9-rs.github.io/blog/allocator-contention-in-a-tokio-service/).
+
+### Broker allocation changes
+
+In a separate counting run with an instrumented server allocator, the `ack`
+workload (500,000 deliveries) went from 3.83M to 2.61M allocation and
+reallocation calls combined (−32%). The 20,000 sequential round trips went
+from 100k to 80k calls (−20%). The counting builds were not used for timings.
+
+Seven interleaved runs with ordinary mimalloc builds showed mixed throughput
+results. For example, 10 queues with 8 producers went from 988k to 1.14M
+median deliveries/s, while the 128 B 1×1 auto-ACK queue went from 151k to
+131k. Sequential RTT p99 was roughly unchanged (41.7 to 40.8 µs). The
+allocation reductions are clear, but these loopback runs do not establish
+a general throughput or latency improvement.
+
 ## Development
 
 ```sh
