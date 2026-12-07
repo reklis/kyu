@@ -1,6 +1,10 @@
 //! tokio-util codec for the STOMP 1.2 wire format.
 
+use std::ops::Range;
+
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use memchr::memchr;
+use smallvec::SmallVec;
 use tokio_util::codec::{Decoder, Encoder};
 
 use crate::frame::{Command, Frame, Str};
@@ -57,7 +61,7 @@ pub enum CodecError {
 #[derive(Debug, Clone, Default)]
 pub struct StompCodec {
     limits: Limits,
-    pending: Option<ParsedHead>,
+    pending: PendingFrame,
 }
 
 impl StompCodec {
@@ -70,17 +74,9 @@ impl StompCodec {
     pub fn with_limits(limits: Limits) -> StompCodec {
         StompCodec {
             limits,
-            pending: None,
+            pending: PendingFrame::default(),
         }
     }
-}
-
-#[derive(Debug, Clone)]
-struct ParsedHead {
-    command: Command,
-    head: Head,
-    /// Offset up to which we have already scanned for the NULL terminator.
-    scanned_to: usize,
 }
 
 impl Decoder for StompCodec {
@@ -88,37 +84,19 @@ impl Decoder for StompCodec {
     type Error = CodecError;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Item>, CodecError> {
-        let mut parsed = if let Some(p) = self.pending.take() {
-            p
-        } else {
-            if let Some(eol) = decode_eol(src) {
-                return eol;
-            }
-            let Some(head) = scan_head(src, &self.limits)? else {
-                return Ok(None);
-            };
-            let command = parse_command(&src[..head.body_start])?;
-            let scanned_to = head.body_start;
-            ParsedHead {
-                command,
-                head,
-                scanned_to,
-            }
-        };
-        let Some(body_end) = find_body_end(src, &mut parsed, &self.limits)? else {
-            self.pending = Some(parsed);
-            return Ok(None);
-        };
-        // The frame is complete: take it out of the buffer as one shared
-        // allocation and hand out headers and body as slices of it.
-        let raw = src.split_to(body_end + 1).freeze();
-        let headers = slice_headers(&raw, &parsed.head, parsed.command.escapes_headers())?;
-        let body = raw.slice(parsed.head.body_start..body_end);
-        Ok(Some(Item::Frame(Frame {
-            command: parsed.command,
-            headers,
-            body,
-        })))
+        if src.len() < self.pending.scanned_to {
+            self.pending.clear();
+        }
+        if self.pending.scanned_to == 0
+            && let Some(eol) = decode_eol(src)
+        {
+            return eol;
+        }
+        let result = self.pending.decode(src, &self.limits);
+        if !matches!(result, Ok(None)) {
+            self.pending.clear();
+        }
+        result
     }
 }
 
@@ -141,63 +119,109 @@ fn decode_eol(src: &mut BytesMut) -> Option<Result<Option<Item>, CodecError>> {
     Some(Ok(Some(Item::Heartbeat)))
 }
 
-/// What a scan of the command and header lines found.
+#[derive(Debug, Clone, Copy)]
+struct HeaderLine {
+    colon: usize,
+    newline: usize,
+}
+
+/// Offsets into the unconsumed read buffer. Both the header and body scans
+/// resume where they stopped, even when a single line spans several reads.
 #[derive(Debug, Clone, Default)]
-struct Head {
-    /// Offset just past the blank line that ends the headers.
-    body_start: usize,
-    header_lines: usize,
+struct PendingFrame {
+    command_end: usize,
+    /// Start of the current line, or start of the body once the head is complete.
+    line_start: usize,
+    scanned_to: usize,
+    head_complete: bool,
+    /// Typical SEND, MESSAGE and ACK frames fit inline; reuse spill capacity
+    /// if this connection regularly sends more headers.
+    lines: SmallVec<[HeaderLine; 6]>,
     content_length: Option<usize>,
 }
 
-/// Finds the end of the headers without allocating, enforcing limits and
-/// header syntax on the way. `None` if the headers are not complete yet.
-fn scan_head(src: &[u8], limits: &Limits) -> Result<Option<Head>, CodecError> {
-    let mut head = Head::default();
-    let mut pos = 0;
-    loop {
-        let Some(nl) = memchr(b'\n', &src[pos..]) else {
-            return incomplete_head(src, pos, limits);
-        };
-        let line = trim_cr(&src[pos..pos + nl]);
-        let first = pos == 0;
-        pos += nl + 1;
-        if line.is_empty() {
-            head.body_start = pos;
-            return Ok(Some(head));
-        }
-        if pos > limits.max_frame_size {
-            return Err(CodecError::FrameTooLarge);
-        }
-        if !first {
-            head.header_line(line, limits)?;
-        }
-    }
+enum Body {
+    Complete(usize),
+    /// Additional buffer capacity to reserve while waiting for the body.
+    More(usize),
 }
 
-/// Headers still arriving: fine unless a limit is already exceeded.
-fn incomplete_head(
-    src: &[u8],
-    line_start: usize,
-    limits: &Limits,
-) -> Result<Option<Head>, CodecError> {
-    if line_start > 0 && src.len() - line_start > limits.max_header_length {
-        Err(CodecError::HeaderTooLong)
-    } else if src.len() > limits.max_frame_size {
-        Err(CodecError::FrameTooLarge)
-    } else {
+impl PendingFrame {
+    fn clear(&mut self) {
+        self.command_end = 0;
+        self.line_start = 0;
+        self.scanned_to = 0;
+        self.head_complete = false;
+        self.lines.clear();
+        self.content_length = None;
+    }
+
+    fn decode(&mut self, src: &mut BytesMut, limits: &Limits) -> Result<Option<Item>, CodecError> {
+        let new_head = !self.head_complete;
+        if new_head && !self.scan_head(src, limits)? {
+            return Ok(None);
+        }
+        let body = self.find_body_end(src, limits);
+        if let Ok(Body::Complete(end)) = body {
+            return self.take_frame(src, end).map(Some);
+        }
+        // Reject invalid UTF-8 as soon as the head arrives, before reserving
+        // space for a body. Complete frames validate UTF-8 in take_frame.
+        if new_head {
+            utf8(&src[..self.line_start])?;
+        }
+        if let Body::More(additional) = body?
+            && additional > 0
+        {
+            src.reserve(additional);
+        }
         Ok(None)
     }
-}
 
-impl Head {
-    /// Checks one header line (EOL already removed).
-    fn header_line(&mut self, line: &[u8], limits: &Limits) -> Result<(), CodecError> {
-        self.header_lines += 1;
+    fn scan_head(&mut self, src: &[u8], limits: &Limits) -> Result<bool, CodecError> {
+        while let Some(nl) = memchr(b'\n', &src[self.scanned_to..]) {
+            let newline = self.scanned_to + nl;
+            let start = self.line_start;
+            let line = trim_cr(&src[start..newline]);
+            self.line_start = newline + 1;
+            self.scanned_to = self.line_start;
+            if line.is_empty() {
+                self.head_complete = true;
+                return Ok(true);
+            }
+            if self.line_start > limits.max_frame_size {
+                return Err(CodecError::FrameTooLarge);
+            }
+            if start == 0 {
+                self.command_end = self.line_start;
+            } else {
+                let colon = self.header_colon(line, limits)? + start;
+                self.lines.push(HeaderLine { colon, newline });
+            }
+        }
+        self.scanned_to = src.len();
+        self.check_partial_line(src, limits)?;
+        Ok(false)
+    }
+
+    fn check_partial_line(&self, src: &[u8], limits: &Limits) -> Result<(), CodecError> {
+        // A trailing CR might be the first byte of CRLF, not part of the header.
+        if self.line_start > 0 && trim_cr(&src[self.line_start..]).len() > limits.max_header_length
+        {
+            Err(CodecError::HeaderTooLong)
+        } else if src.len() > limits.max_frame_size {
+            Err(CodecError::FrameTooLarge)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Validates a complete header line (EOL removed), returning its colon offset.
+    fn header_colon(&mut self, line: &[u8], limits: &Limits) -> Result<usize, CodecError> {
         if line.len() > limits.max_header_length {
             return Err(CodecError::HeaderTooLong);
         }
-        if self.header_lines > limits.max_headers {
+        if self.lines.len() >= limits.max_headers {
             return Err(CodecError::TooManyHeaders);
         }
         if memchr(b'\r', line).is_some() {
@@ -215,91 +239,91 @@ impl Head {
         if self.content_length.is_none() && &line[..colon] == b"content-length" {
             self.content_length = Some(parse_content_length(&line[colon + 1..])?);
         }
-        Ok(())
+        Ok(colon)
     }
-}
 
-/// Checks the header block is UTF-8 and parses the command line. Checking
-/// the whole block once also covers every header: slicing UTF-8 at ASCII
-/// bytes (EOL, ':') leaves valid UTF-8.
-fn parse_command(head: &[u8]) -> Result<Command, CodecError> {
-    let head = utf8(head)?;
-    let line = head.split('\n').next().unwrap_or_default();
-    Ok(Command::parse(line.strip_suffix('\r').unwrap_or(line)))
-}
-
-/// Locates the body's terminating NULL. `None` if the body is incomplete.
-/// Reserves space in `src` when `content-length` is known to avoid repeated
-/// buffer reallocations while reading large frames.
-fn find_body_end(
-    src: &mut BytesMut,
-    parsed: &mut ParsedHead,
-    limits: &Limits,
-) -> Result<Option<usize>, CodecError> {
-    let end = match parsed.head.content_length {
-        Some(len) => {
-            let end = parsed
-                .head
-                .body_start
+    fn find_body_end(&mut self, src: &[u8], limits: &Limits) -> Result<Body, CodecError> {
+        if let Some(len) = self.content_length {
+            let end = self
+                .line_start
                 .checked_add(len)
                 .ok_or(CodecError::FrameTooLarge)?;
-            if end + 1 > limits.max_frame_size {
+            if end >= limits.max_frame_size {
                 return Err(CodecError::FrameTooLarge);
             }
-            match src.get(end) {
-                None => {
-                    src.reserve(end + 1 - src.len());
-                    return Ok(None);
-                }
-                Some(0) => end,
-                Some(_) => return Err(CodecError::MissingNull),
+            return match src.get(end) {
+                None => Ok(Body::More(end + 1 - src.len())),
+                Some(0) => Ok(Body::Complete(end)),
+                Some(_) => Err(CodecError::MissingNull),
+            };
+        }
+        match memchr(0, &src[self.scanned_to..]) {
+            Some(i) if self.scanned_to + i < limits.max_frame_size => {
+                Ok(Body::Complete(self.scanned_to + i))
+            }
+            _ if src.len() > limits.max_frame_size => Err(CodecError::FrameTooLarge),
+            _ => {
+                self.scanned_to = src.len();
+                Ok(Body::More(0))
             }
         }
-        None => match memchr(0, &src[parsed.scanned_to..]) {
-            Some(i) => parsed.scanned_to + i,
-            None if src.len() > limits.max_frame_size => return Err(CodecError::FrameTooLarge),
-            None => {
-                parsed.scanned_to = src.len();
-                return Ok(None);
-            }
-        },
-    };
-    if end + 1 > limits.max_frame_size {
-        return Err(CodecError::FrameTooLarge);
     }
-    Ok(Some(end))
-}
 
-/// Builds the header list from a complete frame already checked by
-/// `scan_head` and `parse_command`.
-fn slice_headers(raw: &Bytes, head: &Head, escaped: bool) -> Result<Vec<(Str, Str)>, CodecError> {
-    let mut headers = Vec::with_capacity(head.header_lines);
-    let mut pos = memchr(b'\n', raw).expect("command line") + 1;
-    for _ in 0..head.header_lines {
-        let nl = pos + memchr(b'\n', &raw[pos..head.body_start]).expect("header line");
-        let end = if raw[nl - 1] == b'\r' { nl - 1 } else { nl };
-        let colon = pos + memchr(b':', &raw[pos..end]).expect("checked by scan_head");
-        headers.push((
-            header_field(raw, pos, colon, escaped)?,
-            header_field(raw, colon + 1, end, escaped)?,
-        ));
-        pos = nl + 1;
+    fn take_frame(&self, src: &mut BytesMut, body_end: usize) -> Result<Item, CodecError> {
+        // Take the complete frame as one allocation for zero-copy slices.
+        let raw = src.split_to(body_end + 1).freeze();
+        let head = utf8(&raw[..self.line_start])?;
+        let line = head
+            .get(..self.command_end - 1)
+            .ok_or(CodecError::InvalidUtf8)?;
+        let command = Command::parse(line.strip_suffix('\r').unwrap_or(line));
+        let headers = self.slice_headers(&raw, head, command.escapes_headers())?;
+        let body = raw.slice(self.line_start..body_end);
+        Ok(Item::Frame(Frame {
+            command,
+            headers,
+            body,
+        }))
     }
-    Ok(headers)
+
+    fn slice_headers(
+        &self,
+        raw: &Bytes,
+        head: &str,
+        escaped: bool,
+    ) -> Result<Vec<(Str, Str)>, CodecError> {
+        let mut headers = Vec::with_capacity(self.lines.len());
+        let mut start = self.command_end;
+        for &HeaderLine { colon, newline } in &self.lines {
+            let end = newline - usize::from(raw[newline - 1] == b'\r');
+            headers.push((
+                header_field(raw, head, start..colon, escaped)?,
+                header_field(raw, head, colon + 1..end, escaped)?,
+            ));
+            start = newline + 1;
+        }
+        Ok(headers)
+    }
 }
 
 /// A header name or value: a slice of the frame unless it must be unescaped.
-fn header_field(raw: &Bytes, from: usize, to: usize, escaped: bool) -> Result<Str, CodecError> {
-    let bytes = &raw[from..to];
+fn header_field(
+    raw: &Bytes,
+    head: &str,
+    range: Range<usize>,
+    escaped: bool,
+) -> Result<Str, CodecError> {
+    let bytes = head
+        .get(range.clone())
+        .ok_or(CodecError::InvalidUtf8)?
+        .as_bytes();
     if escaped && bytes.contains(&b'\\') {
         unescape(bytes).map(Str::from)
     } else {
-        // SAFETY: inside the UTF-8 checked header block, cut at ASCII bytes.
-        Ok(unsafe { Str::from_utf8_unchecked(raw.slice(from..to)) })
+        // SAFETY: get checked the range against the UTF-8 header block of raw.
+        Ok(unsafe { Str::from_utf8_unchecked(raw.slice(range)) })
     }
 }
-
-use memchr::memchr;
 
 fn parse_content_length(v: &[u8]) -> Result<usize, CodecError> {
     if v.is_empty() || !v.iter().all(u8::is_ascii_digit) {

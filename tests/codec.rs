@@ -138,6 +138,31 @@ fn incomplete_frame_waits_for_more_data() {
 }
 
 #[test]
+fn many_headers_may_arrive_one_byte_at_a_time() {
+    let mut input = b"MESSAGE\r\n".to_vec();
+    for i in 0..20 {
+        input.extend_from_slice(format!("x-meta-{i}:value-{i}\r\n").as_bytes());
+    }
+    input.extend_from_slice(b"\r\nbody\0");
+
+    let mut codec = StompCodec::new();
+    let mut buf = BytesMut::new();
+    let mut decoded = None;
+    for byte in input {
+        buf.extend_from_slice(&[byte]);
+        if let Some(Item::Frame(frame)) = codec.decode(&mut buf).unwrap() {
+            decoded = Some(frame);
+        }
+    }
+
+    let frame = decoded.expect("complete frame");
+    assert_eq!(frame.headers.len(), 20);
+    assert_eq!(frame.header("x-meta-0"), Some("value-0"));
+    assert_eq!(frame.header("x-meta-19"), Some("value-19"));
+    assert_eq!(&frame.body[..], b"body");
+}
+
+#[test]
 fn line_without_colon_is_malformed() {
     assert!(matches!(
         decode_all(b"SEND\ndestination\n\n\0"),

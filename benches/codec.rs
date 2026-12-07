@@ -92,5 +92,35 @@ fn bench(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench);
+fn decode_headers(c: &mut Criterion) {
+    let mut many = message(128);
+    for i in 0..32 {
+        many = many.with_header(format!("x-meta-{i}"), "a custom header value");
+    }
+    let long = message(128).with_header("x-meta", "x".repeat(4096));
+    let mut g = c.benchmark_group("decode_headers");
+    for (name, bytes, chunk) in [
+        ("ack", b"ACK\nid:0-123456\n\n\0".to_vec(), usize::MAX),
+        ("many", encoded(&many), usize::MAX),
+        ("many_chunked_16", encoded(&many), 16),
+        ("long_chunked_16", encoded(&long), 16),
+    ] {
+        g.throughput(Throughput::Bytes(bytes.len() as u64));
+        g.bench_with_input(name, &bytes, |b, bytes| {
+            let mut codec = StompCodec::new();
+            b.iter(|| {
+                let mut buf = BytesMut::with_capacity(bytes.len());
+                let mut frame = None;
+                for part in bytes.chunks(chunk) {
+                    buf.extend_from_slice(part);
+                    frame = codec.decode(&mut buf).unwrap();
+                }
+                black_box(frame.unwrap());
+            });
+        });
+    }
+    g.finish();
+}
+
+criterion_group!(benches, bench, decode_headers);
 criterion_main!(benches);
