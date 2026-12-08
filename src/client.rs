@@ -353,6 +353,7 @@ impl Client {
             out: out_rx,
             hb_out: negotiate(cx, sy),
             hb_in: negotiate(sx, cy),
+            write_waiters: Vec::new(),
         };
         tokio::spawn(io.run(closed_tx));
 
@@ -604,6 +605,8 @@ struct IoTask {
     out: mpsc::UnboundedReceiver<Outgoing>,
     hb_out: Option<Duration>,
     hb_in: Option<Duration>,
+    /// Reused completion list for a burst; draining retains its capacity.
+    write_waiters: Vec<oneshot::Sender<Result<(), Error>>>,
 }
 
 impl IoTask {
@@ -711,7 +714,6 @@ impl IoTask {
         hb: &mut Heartbeats,
     ) -> Option<Error> {
         let mut next = first;
-        let mut waiters = Vec::new();
         let mut close = false;
         let mut failed = None;
         loop {
@@ -723,7 +725,7 @@ impl IoTask {
                     } else {
                         *disconnecting = frame.command == Command::Disconnect;
                         match self.conn.feed(frame).await {
-                            Ok(()) => waiters.push(done),
+                            Ok(()) => self.write_waiters.push(done),
                             Err(e) => {
                                 let e = Error::from(e);
                                 let _ = done.send(Err(e.clone()));
@@ -737,7 +739,7 @@ impl IoTask {
                     break;
                 }
             }
-            if waiters.len() >= 256 {
+            if self.write_waiters.len() >= 256 {
                 break;
             }
             match self.out.try_recv() {
@@ -751,7 +753,7 @@ impl IoTask {
             failed = Some(e.into());
         }
         let res = failed.clone().map_or(Ok(()), Err);
-        for done in waiters {
+        for done in self.write_waiters.drain(..) {
             let _ = done.send(res.clone());
         }
         if let Some(e) = failed {

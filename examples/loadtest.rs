@@ -7,7 +7,7 @@
 //!       --host / --login guest --passcode guest       # external broker
 //!       --server-pid PID     # measure the broker's CPU/RSS (idle, slowconsumer)
 //!
-//! Scenarios: rtt, queue, parallel, destinations, ack, fanout, idle,
+//! Scenarios: rtt, paced, queue, large, parallel, pipeline, destinations, ack, fanout, idle,
 //!            slowconsumer, connections
 //! Latency is measured from just before SEND to MESSAGE arrival, using a
 //! timestamp header (so producers and consumers must share a process).
@@ -201,7 +201,7 @@ async fn queue(
 
 /// N independent producer/consumer pairs, each on its own queue: shows how
 /// throughput scales when destinations don't contend with each other.
-async fn parallel(addr: SocketAddr, pairs: usize, per_pair: u64) {
+async fn parallel(addr: SocketAddr, pairs: usize, per_pair: u64, window: usize) {
     let mut ready = Vec::new();
     for _ in 0..pairs {
         let dest = format!("/queue/{}", unique("par"));
@@ -222,10 +222,21 @@ async fn parallel(addr: SocketAddr, pairs: usize, per_pair: u64) {
             c.disconnect().await.ok();
         });
         set.spawn(async move {
-            for _ in 0..per_pair {
-                p.send(OutgoingMessage::new(&dest).body(body.clone()))
+            if window == 1 {
+                for _ in 0..per_pair {
+                    p.send(OutgoingMessage::new(&dest).body(body.clone()))
+                        .await
+                        .unwrap();
+                }
+            } else {
+                for offset in (0..per_pair).step_by(window) {
+                    let count = (per_pair - offset).min(window as u64);
+                    futures::future::try_join_all(
+                        (0..count).map(|_| p.send(OutgoingMessage::new(&dest).body(body.clone()))),
+                    )
                     .await
                     .unwrap();
+                }
             }
             p.disconnect().await.ok();
         });
@@ -553,6 +564,51 @@ async fn rtt(addr: SocketAddr, rounds: usize) {
     c.disconnect().await.ok();
 }
 
+/// Fixed offered load in 1ms batches. Latency starts at the scheduled emission
+/// time, so a producer that falls behind cannot hide its backlog from p99.
+async fn paced(addr: SocketAddr, per_second: u64) {
+    let dest = format!("/queue/{}", unique("paced"));
+    let consumer = Client::connect(addr, opts()).await.unwrap();
+    let mut sub = consumer.subscribe(&dest, AckMode::Auto).await.unwrap();
+    let producer = Client::connect(addr, opts()).await.unwrap();
+    let start = Instant::now() + Duration::from_millis(10);
+    let total = per_second * 3;
+    let receive = tokio::spawn(async move {
+        let mut lat = Latencies::default();
+        for _ in 0..total {
+            let m = sub.recv().await.expect("paced subscription closed");
+            let scheduled: u64 = m.header("x-t").unwrap().parse().unwrap();
+            lat.0.push(start.elapsed().as_nanos() as u64 - scheduled);
+        }
+        let elapsed = start.elapsed();
+        consumer.disconnect().await.unwrap();
+        (lat, elapsed)
+    });
+    let body = bytes::Bytes::from_static(&[b'x'; 128]);
+    for tick in 0..3_000 {
+        let due = start + Duration::from_millis(tick);
+        tokio::time::sleep_until(due.into()).await;
+        for _ in 0..per_second / 1_000 {
+            producer
+                .send(
+                    OutgoingMessage::new(&dest)
+                        .header("x-t", (tick * 1_000_000).to_string())
+                        .body(body.clone()),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let (mut lat, elapsed) = receive.await.unwrap();
+    producer.disconnect().await.unwrap();
+    println!(
+        "  offered {:>7}/s  deliver {:>7}/s   {}",
+        human(per_second as f64),
+        human(rate(total, elapsed)),
+        lat.report()
+    );
+}
+
 /// Runs a server in this process; its CPU and memory are then measured as ours.
 async fn start_server() -> SocketAddr {
     // Heart-beats only happen when a client asks for them.
@@ -566,22 +622,26 @@ async fn start_server() -> SocketAddr {
     addr
 }
 
-#[tokio::main]
-async fn main() {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let host = take_flag(&mut args, "--host").unwrap_or_else(|| "localhost".into());
-    let login = take_flag(&mut args, "--login");
-    let passcode = take_flag(&mut args, "--passcode");
+async fn target(args: &mut Vec<String>) -> SocketAddr {
+    let host = take_flag(args, "--host").unwrap_or_else(|| "localhost".into());
+    let login = take_flag(args, "--login");
+    let passcode = take_flag(args, "--passcode");
     CONNECT
         .set((host, login.map(|l| (l, passcode.unwrap_or_default()))))
         .unwrap();
-    if let Some(pid) = take_flag(&mut args, "--server-pid") {
+    if let Some(pid) = take_flag(args, "--server-pid") {
         MEASURED.set(pid).unwrap();
     }
-    let addr = match take_flag(&mut args, "--addr") {
+    match take_flag(args, "--addr") {
         Some(a) => a.parse().expect("--addr host:port"),
         None => start_server().await,
-    };
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let addr = target(&mut args).await;
     let all = args.is_empty();
     let want = |s: &str| all || args.iter().any(|a| a == s);
     println!(
@@ -593,7 +653,7 @@ async fn main() {
         println!("\n[rtt] single-connection latency");
         rtt(addr, 20_000).await;
     }
-    if want("queue") {
+    if want("queue") || want("large") {
         println!("\n[queue] producers -> queue -> consumers");
         for (p, c, size, n) in [
             (1, 1, 128, 200_000),
@@ -604,13 +664,28 @@ async fn main() {
             (4, 4, 16 * 1024, 100_000),
             (1, 1, 1024 * 1024, 1_000),
         ] {
+            if !want("queue") && size < 16 * 1024 {
+                continue;
+            }
             queue(addr, p, c, size, n, AckMode::Auto).await;
+        }
+    }
+    if want("paced") {
+        println!("\n[paced] fixed offered load, 128 B, 1ms batches, scheduled-to-delivery latency");
+        for rate in [10_000, 50_000, 100_000] {
+            paced(addr, rate).await;
         }
     }
     if want("parallel") {
         println!("\n[parallel] independent queues, one producer and consumer each");
         for pairs in [1, 2, 4, 8, 16] {
-            parallel(addr, pairs, 200_000).await;
+            parallel(addr, pairs, 200_000, 1).await;
+        }
+    }
+    if want("pipeline") {
+        println!("\n[pipeline] independent queues, up to 64 concurrent sends per producer");
+        for pairs in [1, 4, 16] {
+            parallel(addr, pairs, 200_000, 64).await;
         }
     }
     if want("destinations") {

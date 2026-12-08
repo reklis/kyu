@@ -271,18 +271,21 @@ impl PendingFrame {
 
     fn take_frame(&self, src: &mut BytesMut, body_end: usize) -> Result<Item, CodecError> {
         // Take the complete frame as one allocation for zero-copy slices.
-        let raw = src.split_to(body_end + 1).freeze();
+        let mut raw = src.split_to(body_end + 1).freeze();
         let head = utf8(&raw[..self.line_start])?;
         let line = head
             .get(..self.command_end - 1)
             .ok_or(CodecError::InvalidUtf8)?;
         let command = Command::parse(line.strip_suffix('\r').unwrap_or(line));
         let headers = self.slice_headers(&raw, head, command.escapes_headers())?;
-        let body = raw.slice(self.line_start..body_end);
+        // Transfer the remaining ownership to the body instead of cloning a
+        // slice and immediately dropping raw (two atomic refcount updates).
+        raw.advance(self.line_start);
+        raw.truncate(body_end - self.line_start);
         Ok(Item::Frame(Frame {
             command,
             headers,
-            body,
+            body: raw,
         }))
     }
 
@@ -297,7 +300,7 @@ impl PendingFrame {
         for &HeaderLine { colon, newline } in &self.lines {
             let end = newline - usize::from(raw[newline - 1] == b'\r');
             headers.push((
-                header_field(raw, head, start..colon, escaped)?,
+                header_name(raw, head, start..colon, escaped)?,
                 header_field(raw, head, colon + 1..end, escaped)?,
             ));
             start = newline + 1;
@@ -306,7 +309,33 @@ impl PendingFrame {
     }
 }
 
-/// A header name or value: a slice of the frame unless it must be unescaped.
+/// Common names need no ownership of the read buffer, avoiding atomic
+/// reference-count updates when these strings are cloned or dropped.
+fn header_name(
+    raw: &Bytes,
+    head: &str,
+    range: Range<usize>,
+    escaped: bool,
+) -> Result<Str, CodecError> {
+    let common = match &raw[range.clone()] {
+        b"destination" => Some("destination"),
+        b"content-length" => Some("content-length"),
+        b"subscription" => Some("subscription"),
+        b"message-id" => Some("message-id"),
+        b"content-type" => Some("content-type"),
+        b"ack" => Some("ack"),
+        b"id" => Some("id"),
+        b"receipt" => Some("receipt"),
+        b"receipt-id" => Some("receipt-id"),
+        _ => None,
+    };
+    if let Some(s) = common {
+        return Ok(Str::from_static(s));
+    }
+    header_field(raw, head, range, escaped)
+}
+
+/// A custom header name or a value: a shared slice, or unescaped text.
 fn header_field(
     raw: &Bytes,
     head: &str,

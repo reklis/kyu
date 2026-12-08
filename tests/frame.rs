@@ -36,7 +36,7 @@ fn str_rejects_invalid_utf8() {
 }
 
 #[test]
-fn decoded_headers_share_the_read_buffer() {
+fn decoded_headers_use_static_protocol_strings_and_shared_custom_fields() {
     let mut buf = BytesMut::from(&b"SEND\ndestination:/queue/a\nx-plain:value\n\nbody\0"[..]);
     let range = buf.as_ptr() as usize..buf.as_ptr() as usize + buf.len();
     let Some(Item::Frame(frame)) = StompCodec::new().decode(&mut buf).unwrap() else {
@@ -44,6 +44,9 @@ fn decoded_headers_share_the_read_buffer() {
     };
     for (k, v) in &frame.headers {
         for s in [k, v] {
+            if s == "destination" {
+                continue; // Common protocol strings use static storage.
+            }
             let p = s.as_bytes().as_ptr() as usize;
             assert!(
                 range.contains(&p),
@@ -53,6 +56,16 @@ fn decoded_headers_share_the_read_buffer() {
     }
     assert_eq!(frame.command, Command::Send);
     assert_eq!(frame.header("x-plain"), Some("value"));
+    let mut other = BytesMut::from(&b"SEND\ndestination:/queue/b\n\n\0"[..]);
+    let Some(Item::Frame(other)) = StompCodec::new().decode(&mut other).unwrap() else {
+        panic!("expected a frame")
+    };
+    assert_eq!(
+        frame.headers[0].0.as_bytes().as_ptr(),
+        other.headers[0].0.as_bytes().as_ptr(),
+        "protocol names should share static storage across independent frames"
+    );
+    assert!(!range.contains(&(frame.headers[0].0.as_bytes().as_ptr() as usize)));
 }
 
 #[test]

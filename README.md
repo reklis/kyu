@@ -5,9 +5,10 @@ server (message broker) in Rust, built on tokio.
 
 - **Spec compliant**: frame format and escaping, `content-length` and binary
   bodies, heart-beating, version negotiation, receipts, transactions and all
-  three ack modes. Built test-first; 179 tests.
-- **Fast**: in the comparison below, kyu delivers 1.4–6.8× the messages per
-  second of the fastest of RabbitMQ, ActiveMQ and Artemis in every scenario.
+  three ack modes. Built test-first; 184 tests.
+- **Measured performance**: recent optimizations reduced 128 B MESSAGE decode
+  time by about 28% and broker CPU by about 4% in an isolated batching test.
+  See [performance results and methodology](#performance).
 - **Bounded memory**: per-subscription prefetch, per-connection write limits,
   producer throttling when a queue is full, and bounded topic buffers.
 
@@ -188,9 +189,41 @@ Node.js, Python and Ruby examples using each language's usual STOMP library;
 
 ## Performance
 
-The same load generator (`examples/loadtest.rs`, using kyu's client) drives
-each broker over STOMP on the same machine. Each broker is started with fresh
-data just before its run and is the only broker running.
+### Recent optimization results
+
+The current development tree includes static protocol header names, direct
+ownership transfer of decoded bodies, timers only for negotiated heart-beats,
+bounded writer drains, selective delivery batching, and reused client
+write-completion buffers.
+
+| Measurement | Before | After | Result |
+|---|---:|---:|---|
+| 128 B MESSAGE decode | 250.8 ns | 181.1 ns | About 28% less time |
+| ACK decode | 106.1 ns | 89.1 ns | About 16% less time |
+| Broker CPU, isolated `large pipeline` batching comparison | 4.04 CPU-s | 3.88 CPU-s | About 4% less CPU |
+| 10,000 connections, median round trips/s | 197.7k | 196.7k | Essentially unchanged; zero connection failures |
+| 10,000 connections, p99 round-trip latency | 167.4 ms | 165.2 ms | Essentially unchanged |
+
+These are separate experiments with different baselines. Decode measurements
+use Criterion pinned to one CPU; the broker comparisons use a fixed external
+load generator and four cores per process. See the [codec results](#header-and-heart-beat-overhead)
+and [writer results](#writer-scheduling-and-channel-batches) for sample counts
+and conditions. Throughput and tail latency still vary by workload, with some
+regressions in saturated queue tests; the gains do not apply to every metric.
+
+The vectored-write experiment was rejected because buffered writes performed
+better for 1 MiB messages. The retained writer continues to buffer payloads.
+Use the [comparison runner](#benchmarking-changes) to evaluate further changes.
+
+### Earlier cross-broker comparison
+
+The following results predate the latest optimizations; the competing brokers
+have not been rerun for the recent measurements above. In this earlier run,
+kyu delivered 1.4–6.8× the rate of the fastest competing broker in each row.
+
+The same load generator (`examples/loadtest.rs`, using kyu's client) drove
+each broker over STOMP on the same machine. Each broker was started with fresh
+data just before its run and was the only broker running.
 
 Deliveries per second, higher is better. The best result in each row is in
 bold. "P×C" means producers × consumers on one queue.
@@ -247,7 +280,7 @@ connection TTL") during the 10,000-client step.
   broker, and another process used one core throughout. Differences under
   about 20% are within run-to-run noise.
 
-### Reproducing
+### Reproducing the cross-broker comparison
 
 Tools come from [devbox](https://www.jetify.com/devbox):
 
@@ -310,6 +343,107 @@ median deliveries/s, while the 128 B 1×1 auto-ACK queue went from 151k to
 131k. Sequential RTT p99 was roughly unchanged (41.7 to 40.8 µs). The
 allocation reductions are clear, but these loopback runs do not establish
 a general throughput or latency improvement.
+
+### Header and heart-beat overhead
+
+The decoder stores common header names as static strings and transfers the
+frame buffer's ownership to the body. Custom names and values still share the
+read buffer unless they require unescaping. This removes reference-count
+updates without copying payloads or changing the wire format.
+
+Criterion estimates before and after these changes on the Ryzen AI 9 HX 370,
+pinned to CPU 0, using 40 samples, a 1-second warm-up and 3-second measurement:
+
+| Decode case | Before | After |
+|---|---:|---:|
+| MESSAGE, 128 B body | 250.8 ns | 181.1 ns |
+| ACK | 106.1 ns | 89.1 ns |
+| MESSAGE with 32 custom headers | 1.477 µs | 1.444 µs |
+| Same headers arriving in 16-byte chunks | 2.189 µs | 2.167 µs |
+| 4 KiB header arriving in 16-byte chunks | 3.484 µs | 3.435 µs |
+
+The chunked many-header change was within Criterion's noise threshold.
+Repeated loopback load tests showed mixed throughput and tail-latency changes,
+including regressions in some contended queue cases; these decode improvements
+do not establish an improvement on every broker metric.
+
+Connections allocate timers only for negotiated heart-beat directions. With
+heart-beating disabled, this saves two timer allocations per endpoint (40,000
+allocations across 10,000 in-process client/server pairs) and bypasses timer
+selection in the event loop.
+
+### Writer scheduling and channel batches
+
+Normal socket drains now return after a bounded batch. Receipt and close
+drains finish the already queued prefix, yielding between batches. Consecutive
+deliveries to a single queue consumer, and topic backlog refills, cross the
+channel in groups of up to 64 frames. Round-robin dispatch and ordinary topic
+fanout bypass that grouping. Batches are published before unlocking the shard
+so later publishers cannot overtake them. Clients also reuse their list of
+write completions instead of reallocating it for every burst.
+
+Five alternating comparisons with batching enabled/disabled, using the same
+bounded writer and fixed client binary, measured median broker CPU of 4.04
+versus 3.88 CPU-seconds for `large pipeline` (about 4% less). Broker and client
+ran in separate processes pinned to CPUs 0–3 and 4–7 on the Ryzen AI 9 HX 370.
+Pipelined delivery rates for 1 / 4 / 16 queues were 1.48 / 3.49 / 3.28 million/s
+before grouping and 1.48 / 3.57 / 3.36 million/s after. These results do not
+establish a general latency or throughput gain for sequential senders.
+
+Three final comparisons at 10,000 connections had no connection failures.
+Median throughput was essentially unchanged (197.7k to 196.7k round trips/s),
+as was p99 (167.4 to 165.2 ms), with four broker cores and four client cores.
+These figures are not directly comparable to in-process runs using all cores.
+
+A vectored-write prototype was discarded: in five isolated comparisons,
+the buffered path delivered 1 MiB messages at a median 4.2k/s versus 3.9k/s
+for vectored writes. The retained writer continues to buffer payloads.
+
+### Benchmarking changes
+
+[`scripts/perf_compare.py`](scripts/perf_compare.py) compares saved broker
+binaries on Linux using Python 3 and `taskset`. Build the load generator once
+with the scenarios you want to exercise, then use that same executable for
+both broker versions:
+
+```sh
+cargo build --release --bin kyu-server --example loadtest
+# Save the starting broker before editing, and keep the load generator fixed.
+cp target/release/kyu-server /tmp/kyu-before
+cp target/release/examples/loadtest /tmp/kyu-loadtest
+# Make the change, then rebuild the broker.
+cargo build --release --bin kyu-server
+python3 scripts/perf_compare.py --baseline /tmp/kyu-before \
+  --candidate target/release/kyu-server --loadtest /tmp/kyu-loadtest \
+  --broker-cpus 0-3 --client-cpus 4-7 \
+  --scenarios rtt queue paced pipeline connections --repeats 5
+```
+
+Choose available, disjoint CPU sets with `--broker-cpus` and `--client-cpus`.
+The runner starts a fresh broker on a dynamic port for each run and alternates
+baseline/candidate order. It prints the results directory, containing per-run
+logs, `config.json`, and `resources.json` with broker user CPU, kernel CPU,
+peak RSS, and workload wall time. Use `--output` to choose a new directory.
+The runner raises the file-descriptor limit up to 65,536, subject to the hard
+limit; ensure the hard limit allows the 10,000-connection scenario.
+
+| Scenario | What it measures |
+|---|---|
+| `rtt` | Sequential send-to-delivery latency on one connection |
+| `queue` | Queue throughput and latency across producer/consumer counts and payload sizes |
+| `large` | Only the 16 KiB and 1 MiB queue cases |
+| `parallel` | Independent queues, with each producer awaiting every send |
+| `pipeline` | Independent queues, with up to 64 concurrent sends per producer |
+| `paced` | Offered rates of 10k, 50k and 100k messages/s in 1ms batches |
+| `connections` | Concurrent connection setup and round trips, up to 10,000 clients |
+| `ack`, `fanout`, `destinations` | Acknowledged queues, topic broadcasts, and many-destination traffic |
+| `idle`, `slowconsumer` | Heart-beat CPU cost and buffering under consumer backpressure |
+
+`paced` measures latency from scheduled emission, including producer delays;
+always check the achieved rate before interpreting p99. Pipelined and
+sequential senders exercise different workloads, so compare each scenario
+against itself. In-process runs include client costs and use a different CPU
+layout from the isolated broker comparisons.
 
 ## Development
 

@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -227,17 +228,21 @@ impl Encoder<Delivery> for StompCodec {
     fn encode(&mut self, d: Delivery, dst: &mut BytesMut) -> Result<(), CodecError> {
         dst.reserve(d.prefix.len() + d.msg.head.len() + d.msg.body.len() + 48);
         dst.put_slice(&d.prefix);
-        if let Some((shard, seq)) = d.ack {
-            dst.put_slice(b"ack:");
-            put_usize(dst, shard);
-            dst.put_u8(b'-');
-            put_u64(dst, seq);
-            dst.put_u8(b'\n');
-        }
+        put_ack(dst, d.ack);
         dst.put_slice(&d.msg.head);
         dst.put_slice(&d.msg.body);
         dst.put_u8(0);
         Ok(())
+    }
+}
+
+fn put_ack(dst: &mut BytesMut, ack: Option<(usize, u64)>) {
+    if let Some((shard, seq)) = ack {
+        dst.put_slice(b"ack:");
+        put_usize(dst, shard);
+        dst.put_u8(b'-');
+        put_u64(dst, seq);
+        dst.put_u8(b'\n');
     }
 }
 
@@ -264,7 +269,7 @@ fn message_prefix(sub_id: &str) -> Bytes {
 #[derive(Clone)]
 struct ConnHandle {
     id: ConnId,
-    tx: mpsc::UnboundedSender<Delivery>,
+    tx: mpsc::UnboundedSender<DeliveryBatch>,
     /// MESSAGE frames handed to the session but not yet written to the socket.
     in_flight: Arc<AtomicUsize>,
 }
@@ -272,9 +277,84 @@ struct ConnHandle {
 /// A connection's state within one shard.
 struct ConnShard {
     handle: ConnHandle,
-    subs: HashMap<Str, SubState>,
+    subs: Subscriptions,
     /// delivery sequence -> subscription id for every unacked message.
     ack_index: HashMap<u64, Str>,
+}
+
+/// Most connections have one subscription in a given shard. Avoid hashing
+/// its id on every delivery, but promote to a map before linear scans become
+/// expensive for clients with many subscriptions in the same shard.
+enum Subscriptions {
+    Few(Vec<(Str, SubState)>),
+    Many(HashMap<Str, SubState>),
+}
+
+impl Default for Subscriptions {
+    fn default() -> Self {
+        // Vec's first amortized growth would reserve several large SubState
+        // entries, while one subscription per shard is overwhelmingly common.
+        Subscriptions::Few(Vec::with_capacity(1))
+    }
+}
+
+impl Subscriptions {
+    const LINEAR_LIMIT: usize = 8;
+
+    fn insert(&mut self, id: Str, sub: SubState) {
+        if let Subscriptions::Few(subs) = self {
+            if subs.len() < Self::LINEAR_LIMIT {
+                subs.push((id, sub));
+                return;
+            }
+            let mut map = HashMap::with_capacity_and_hasher(
+                subs.len() + 1,
+                foldhash::fast::RandomState::default(),
+            );
+            map.extend(std::mem::take(subs));
+            map.insert(id, sub);
+            *self = Subscriptions::Many(map);
+            return;
+        }
+        let Subscriptions::Many(subs) = self else {
+            unreachable!()
+        };
+        subs.insert(id, sub);
+    }
+
+    fn remove(&mut self, id: &str) -> Option<SubState> {
+        match self {
+            Subscriptions::Few(subs) => {
+                let i = subs.iter().position(|(candidate, _)| candidate == id)?;
+                Some(subs.swap_remove(i).1)
+            }
+            Subscriptions::Many(subs) => subs.remove(id),
+        }
+    }
+
+    fn get_mut(&mut self, id: &str) -> Option<&mut SubState> {
+        match self {
+            Subscriptions::Few(subs) => subs
+                .iter_mut()
+                .find(|(candidate, _)| candidate == id)
+                .map(|(_, sub)| sub),
+            Subscriptions::Many(subs) => subs.get_mut(id),
+        }
+    }
+
+    fn ids(&self) -> Vec<Str> {
+        match self {
+            Subscriptions::Few(subs) => subs.iter().map(|(id, _)| id.clone()).collect(),
+            Subscriptions::Many(subs) => subs.keys().cloned().collect(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Subscriptions::Few(subs) => subs.is_empty(),
+            Subscriptions::Many(subs) => subs.is_empty(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -305,10 +385,113 @@ struct Broker {
 
 #[derive(Default)]
 struct Shard {
-    index: usize,
+    deliveries: Dispatch,
     conns: HashMap<ConnId, ConnShard>,
     destinations: HashMap<String, Destination>,
+}
+
+struct DeliveryBatch {
+    first: Delivery,
+    rest: Vec<Delivery>,
+}
+
+/// Group consecutive deliveries to the same connection while holding a shard
+/// lock. The first delivery stays inline, so single deliveries need no Vec allocation.
+#[derive(Default)]
+struct Dispatch {
+    index: usize,
     seq: u64,
+    pending: Option<(ConnId, mpsc::UnboundedSender<DeliveryBatch>, DeliveryBatch)>,
+}
+
+impl Dispatch {
+    fn send(&mut self, handle: &ConnHandle, delivery: Delivery, batchable: bool) {
+        if !batchable {
+            self.flush();
+            let _ = handle.tx.send(DeliveryBatch {
+                first: delivery,
+                rest: Vec::new(),
+            });
+            return;
+        }
+        if let Some((id, _, batch)) = &mut self.pending
+            && *id == handle.id
+            && batch.rest.len() < 63
+        {
+            batch.rest.push(delivery);
+            return;
+        }
+        self.flush();
+        self.pending = Some((
+            handle.id,
+            handle.tx.clone(),
+            DeliveryBatch {
+                first: delivery,
+                rest: Vec::new(),
+            },
+        ));
+    }
+
+    fn flush(&mut self) {
+        if let Some((_, tx, batch)) = self.pending.take() {
+            let _ = tx.send(batch);
+        }
+    }
+}
+
+/// Publish the last batch before unlocking: another publisher on this shard
+/// must not overtake it. This also covers early returns and transaction guards.
+struct ShardGuard<'a>(std::sync::MutexGuard<'a, Shard>);
+
+impl Deref for ShardGuard<'_> {
+    type Target = Shard;
+    fn deref(&self) -> &Shard {
+        &self.0
+    }
+}
+
+impl DerefMut for ShardGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Shard {
+        &mut self.0
+    }
+}
+
+impl Drop for ShardGuard<'_> {
+    fn drop(&mut self) {
+        self.0.deliveries.flush();
+    }
+}
+
+struct DeliveryRx {
+    rx: mpsc::UnboundedReceiver<DeliveryBatch>,
+    pending: std::vec::IntoIter<Delivery>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl DeliveryRx {
+    async fn recv(&mut self) -> Option<Delivery> {
+        if let Some(d) = self.pending.next() {
+            return Some(d);
+        }
+        let batch = self.rx.recv().await?;
+        self.pending = batch.rest.into_iter();
+        Some(batch.first)
+    }
+
+    fn try_recv(&mut self) -> Result<Delivery, mpsc::error::TryRecvError> {
+        if let Some(d) = self.pending.next() {
+            return Ok(d);
+        }
+        let batch = self.rx.try_recv()?;
+        self.pending = batch.rest.into_iter();
+        Ok(batch.first)
+    }
+
+    /// Upper bound on queued frames, including frames being written. Taking
+    /// this snapshot bounds a drain even while publishers append more batches.
+    fn len(&self) -> usize {
+        self.in_flight.load(Ordering::Relaxed)
+    }
 }
 
 fn is_topic(destination: &str) -> bool {
@@ -342,7 +525,10 @@ impl Broker {
             shards: (0..n)
                 .map(|index| {
                     Mutex::new(Shard {
-                        index,
+                        deliveries: Dispatch {
+                            index,
+                            ..Dispatch::default()
+                        },
                         ..Shard::default()
                     })
                 })
@@ -365,8 +551,8 @@ impl Broker {
         h % self.shards.len()
     }
 
-    fn lock(&self, shard: usize) -> std::sync::MutexGuard<'_, Shard> {
-        self.shards[shard].lock().unwrap()
+    fn lock(&self, shard: usize) -> ShardGuard<'_> {
+        ShardGuard(self.shards[shard].lock().unwrap())
     }
 
     fn subscribe(
@@ -392,8 +578,8 @@ impl Broker {
     fn disconnect(&self, conn: ConnId, shards: impl IntoIterator<Item = usize>) {
         for shard in shards {
             let mut sh = self.lock(shard);
-            let ids: Vec<Str> = match sh.conns.get(&conn) {
-                Some(c) => c.subs.keys().cloned().collect(),
+            let ids = match sh.conns.get(&conn) {
+                Some(c) => c.subs.ids(),
                 None => continue,
             };
             for id in ids {
@@ -443,13 +629,16 @@ impl Broker {
             if let Some(t) = sh.run(&self.flow, conn, op) {
                 throttle = Some(t);
             }
+            // Transactions can alternate shards while retaining every lock.
+            // Preserve their delivery order across those shard boundaries.
+            sh.deliveries.flush();
         };
         if ops.len() == 1 {
             let op = ops.into_iter().next().unwrap();
             let mut sh = self.lock(shard_of(&op));
             run(&mut sh, op);
         } else {
-            let mut guards: BTreeMap<usize, std::sync::MutexGuard<'_, Shard>> = BTreeMap::new();
+            let mut guards: BTreeMap<usize, ShardGuard<'_>> = BTreeMap::new();
             let shards: std::collections::BTreeSet<usize> = ops.iter().map(shard_of).collect();
             for s in shards {
                 guards.insert(s, self.lock(s));
@@ -480,8 +669,8 @@ impl Broker {
     fn resume(&self, conn: ConnId, shards: impl IntoIterator<Item = usize>) {
         for shard in shards {
             let mut sh = self.lock(shard);
-            let subs: Vec<Str> = match sh.conns.get(&conn) {
-                Some(c) => c.subs.keys().cloned().collect(),
+            let subs = match sh.conns.get(&conn) {
+                Some(c) => c.subs.ids(),
                 None => continue,
             };
             for sub in subs {
@@ -556,7 +745,7 @@ impl Shard {
         let sub_id = Str::from(id);
         let c = self.conns.entry(conn.id).or_insert_with(|| ConnShard {
             handle: conn.clone(),
-            subs: HashMap::default(),
+            subs: Subscriptions::default(),
             ack_index: HashMap::default(),
         });
         c.subs.insert(
@@ -610,17 +799,16 @@ impl Shard {
     /// Offers a topic message to every current subscriber.
     fn broadcast(&mut self, flow: &FlowLimits, msg: &Msg) {
         let Shard {
-            index,
+            deliveries,
             conns,
             destinations,
-            seq,
         } = self;
         let Some(dest) = destinations.get(msg.destination.as_str()) else {
             return;
         };
         for (conn, sub_id) in &dest.subscribers {
             if let Some(c) = conns.get_mut(conn) {
-                offer_topic(flow, *index, seq, c, sub_id, msg);
+                offer_topic(flow, deliveries, c, sub_id, msg);
             }
         }
     }
@@ -629,10 +817,9 @@ impl Shard {
     /// the queue is now full.
     fn enqueue(&mut self, flow: &FlowLimits, msg: Msg) -> Option<Throttle> {
         let Shard {
-            index,
+            deliveries,
             conns,
             destinations,
-            seq,
         } = self;
         let dest = match destinations.get_mut(msg.destination.as_str()) {
             Some(d) => d,
@@ -642,13 +829,13 @@ impl Shard {
         };
         // Fast path: nothing pending and a subscriber can take it immediately.
         if dest.pending.is_empty() && !dest.subscribers.is_empty() {
-            match try_deliver_one(*index, seq, flow, conns, dest, msg) {
+            match try_deliver_one(deliveries, flow, conns, dest, msg) {
                 Ok(()) => return None,
                 Err(msg) => dest.pending.push_back(msg),
             }
         } else {
             dest.pending.push_back(msg);
-            dispatch_dest(*index, seq, flow, conns, dest);
+            dispatch_dest(deliveries, flow, conns, dest);
         }
         if dest.pending.len() < flow.max_queue_depth {
             return None;
@@ -670,23 +857,21 @@ impl Shard {
     /// Hands pending queue messages to subscribers with room, round robin.
     fn dispatch(&mut self, flow: &FlowLimits, dest_name: &str) {
         let Shard {
-            index,
+            deliveries,
             conns,
             destinations,
-            seq,
         } = self;
         if let Some(dest) = destinations.get_mut(dest_name) {
-            dispatch_dest(*index, seq, flow, conns, dest);
+            dispatch_dest(deliveries, flow, conns, dest);
         }
     }
 
     /// Gives a subscriber that gained room as much as it can now take.
     fn refill(&mut self, flow: &FlowLimits, conn: ConnId, sub_id: &Str) {
         let Shard {
-            index,
+            deliveries,
             conns,
             destinations,
-            seq,
         } = self;
         let Some(c) = conns.get_mut(&conn) else {
             return;
@@ -697,10 +882,18 @@ impl Shard {
         if is_topic(&sub.destination) {
             while !sub.backlog.is_empty() && can_take(flow, &c.handle, sub) {
                 let msg = sub.backlog.pop_front().unwrap();
-                deliver_sub(*index, seq, &c.handle, &mut c.ack_index, sub_id, sub, msg);
+                deliver_sub(
+                    deliveries,
+                    &c.handle,
+                    &mut c.ack_index,
+                    sub_id,
+                    sub,
+                    msg,
+                    true,
+                );
             }
         } else if let Some(dest) = destinations.get_mut(sub.destination.as_str()) {
-            dispatch_dest(*index, seq, flow, conns, dest);
+            dispatch_dest(deliveries, flow, conns, dest);
         }
     }
 
@@ -732,8 +925,7 @@ impl Shard {
 /// Tries to hand `msg` to the next round-robin subscriber with room.
 /// Returns `Err(msg)` if no subscriber can take a message right now.
 fn try_deliver_one(
-    index: usize,
-    seq: &mut u64,
+    deliveries: &mut Dispatch,
     flow: &FlowLimits,
     conns: &mut HashMap<ConnId, ConnShard>,
     dest: &mut Destination,
@@ -748,7 +940,15 @@ fn try_deliver_one(
             && can_take(flow, &c.handle, sub)
         {
             dest.next = idx + 1;
-            deliver_sub(index, seq, &c.handle, &mut c.ack_index, sub_id, sub, msg);
+            deliver_sub(
+                deliveries,
+                &c.handle,
+                &mut c.ack_index,
+                sub_id,
+                sub,
+                msg,
+                n == 1,
+            );
             return Ok(());
         }
     }
@@ -757,15 +957,14 @@ fn try_deliver_one(
 
 /// Hands pending messages of `dest` to subscribers with room, round robin.
 fn dispatch_dest(
-    index: usize,
-    seq: &mut u64,
+    deliveries: &mut Dispatch,
     flow: &FlowLimits,
     conns: &mut HashMap<ConnId, ConnShard>,
     dest: &mut Destination,
 ) {
     while !dest.pending.is_empty() && !dest.subscribers.is_empty() {
         let msg = dest.pending.pop_front().unwrap();
-        if let Err(msg) = try_deliver_one(index, seq, flow, conns, dest, msg) {
+        if let Err(msg) = try_deliver_one(deliveries, flow, conns, dest, msg) {
             dest.pending.push_front(msg);
             break;
         }
@@ -779,8 +978,7 @@ fn dispatch_dest(
 /// Delivers a topic message now, or buffers it if the subscriber is busy.
 fn offer_topic(
     flow: &FlowLimits,
-    shard: usize,
-    seq: &mut u64,
+    deliveries: &mut Dispatch,
     c: &mut ConnShard,
     sub_id: &Str,
     msg: &Msg,
@@ -790,13 +988,13 @@ fn offer_topic(
     };
     if sub.backlog.is_empty() && can_take(flow, &c.handle, sub) {
         deliver_sub(
-            shard,
-            seq,
+            deliveries,
             &c.handle,
             &mut c.ack_index,
             sub_id,
             sub,
             msg.clone(),
+            false,
         );
     } else if flow.topic_backlog > 0 {
         if sub.backlog.len() >= flow.topic_backlog {
@@ -807,28 +1005,32 @@ fn offer_topic(
 }
 
 fn deliver_sub(
-    shard: usize,
-    seq: &mut u64,
+    deliveries: &mut Dispatch,
     handle: &ConnHandle,
     ack_index: &mut HashMap<u64, Str>,
     sub_id: &Str,
     sub: &mut SubState,
     msg: Msg,
+    batchable: bool,
 ) {
     let ack = if sub.ack == AckMode::Auto {
         None
     } else {
-        *seq += 1;
-        sub.unacked.insert(*seq, msg.clone());
-        ack_index.insert(*seq, sub_id.clone());
-        Some((shard, *seq))
+        deliveries.seq += 1;
+        sub.unacked.insert(deliveries.seq, msg.clone());
+        ack_index.insert(deliveries.seq, sub_id.clone());
+        Some((deliveries.index, deliveries.seq))
     };
     handle.in_flight.fetch_add(1, Ordering::Relaxed);
-    let _ = handle.tx.send(Delivery {
-        prefix: sub.prefix.clone(),
-        ack,
-        msg,
-    });
+    deliveries.send(
+        handle,
+        Delivery {
+            prefix: sub.prefix.clone(),
+            ack,
+            msg,
+        },
+        batchable,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -895,7 +1097,7 @@ enum Flow {
 }
 
 impl Session {
-    fn new(id: ConnId, broker: Arc<Broker>) -> (Session, mpsc::UnboundedReceiver<Delivery>) {
+    fn new(id: ConnId, broker: Arc<Broker>) -> (Session, DeliveryRx) {
         let (tx, rx) = mpsc::unbounded_channel();
         let handle = ConnHandle {
             id,
@@ -911,6 +1113,11 @@ impl Session {
             messages: 0,
             batch: Vec::new(),
             refills: Vec::new(),
+        };
+        let rx = DeliveryRx {
+            rx,
+            pending: Vec::new().into_iter(),
+            in_flight: session.handle.in_flight.clone(),
         };
         (session, rx)
     }
@@ -952,7 +1159,7 @@ impl Session {
                 }
                 Some(frame) = rx.recv() => {
                     if conn.feed(frame).await.is_err() { break Ok(()); }
-                    match flush_queued(&mut conn, &mut rx).await {
+                    match flush_queued(&mut conn, &mut rx, Flush::Batch).await {
                         Ok(n) => session.written(n + 1),
                         Err(_) => break Ok(()),
                     }
@@ -971,7 +1178,7 @@ impl Session {
         // Any transactions still open are implicitly aborted.
         session.transactions.clear();
         broker.disconnect(id, session.shards());
-        let _ = flush_queued(&mut conn, &mut rx).await;
+        let _ = flush_queued(&mut conn, &mut rx, Flush::Pending).await;
         match outcome {
             Err(fatal) => close_with_error(conn, fatal).await,
             Ok(()) => linger_close(conn).await,
@@ -988,7 +1195,7 @@ impl Session {
     async fn burst(
         &mut self,
         conn: &mut Conn,
-        rx: &mut mpsc::UnboundedReceiver<Delivery>,
+        rx: &mut DeliveryRx,
         hb: &mut Heartbeats,
         first: Option<Result<Item, CodecError>>,
     ) -> Option<Result<(), Fatal>> {
@@ -1025,7 +1232,7 @@ impl Session {
         &mut self,
         frame: Frame,
         conn: &mut Conn,
-        rx: &mut mpsc::UnboundedReceiver<Delivery>,
+        rx: &mut DeliveryRx,
         hb: &mut Heartbeats,
     ) -> Option<Result<(), Fatal>> {
         let receipt = frame.header_value("receipt").cloned();
@@ -1067,13 +1274,13 @@ impl Session {
     async fn write_pending(
         &mut self,
         conn: &mut Conn,
-        rx: &mut mpsc::UnboundedReceiver<Delivery>,
+        rx: &mut DeliveryRx,
         hb: &mut Heartbeats,
     ) -> Option<Result<(), Fatal>> {
         if let Err(fatal) = self.flush_batch() {
             return Some(Err(fatal));
         }
-        match flush_queued(conn, rx).await {
+        match flush_queued(conn, rx, Flush::Pending).await {
             Ok(0) => None,
             Ok(n) => {
                 self.written(n);
@@ -1313,27 +1520,39 @@ fn handshake(f: &Frame, config: &ServerConfig) -> Result<Heartbeating, Fatal> {
     Ok((negotiate(sx, cy), negotiate(cx, sy)))
 }
 
-/// Writes the frames already queued for this connection (plus anything
-/// previously fed) with a single flush per batch. Returns how many it took
-/// from the queue.
+enum Flush {
+    /// Return to the connection's event loop after one bounded batch.
+    Batch,
+    /// Flush the queued prefix before a receipt or close, yielding between batches.
+    Pending,
+}
+
+/// Bound each drain by a snapshot of outstanding deliveries, so concurrent
+/// publishers cannot extend it indefinitely. Receipts follow the queued prefix.
 async fn flush_queued(
     conn: &mut Conn,
-    rx: &mut mpsc::UnboundedReceiver<Delivery>,
+    rx: &mut DeliveryRx,
+    mode: Flush,
 ) -> Result<usize, CodecError> {
     const BATCH: usize = 256;
+    const BYTES: usize = 4 * 1024 * 1024;
+    let pending = rx.len();
     let mut total = 0;
     loop {
         let mut n = 0;
-        while n < BATCH {
+        let mut bytes = 0;
+        while n < BATCH && bytes < BYTES && total + n < pending {
             let Ok(frame) = rx.try_recv() else { break };
+            bytes += frame.prefix.len() + frame.msg.head.len() + frame.msg.body.len() + 48;
             conn.feed(frame).await?;
             n += 1;
         }
         SinkExt::<Frame>::flush(conn).await?;
         total += n;
-        if n < BATCH {
+        if n == 0 || total >= pending || matches!(mode, Flush::Batch) {
             return Ok(total);
         }
+        tokio::task::yield_now().await;
     }
 }
 

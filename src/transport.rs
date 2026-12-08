@@ -132,27 +132,26 @@ pub enum Tick {
     PeerDead,
 }
 
-/// Heart-beat bookkeeping for one connection. The timers are created once and
-/// only re-armed when they fire, so the per-frame cost is a timestamp store.
+/// Heart-beat bookkeeping for one connection. Negotiated timers are created
+/// once and only re-armed when they fire. Disabled directions allocate no timer.
 pub struct Heartbeats {
     out: Option<Duration>,
     inn: Option<Duration>,
     last_write: Instant,
     last_read: LastRead,
-    write_timer: Pin<Box<Sleep>>,
-    read_timer: Pin<Box<Sleep>>,
+    write_timer: Option<Pin<Box<Sleep>>>,
+    read_timer: Option<Pin<Box<Sleep>>>,
 }
 
 impl Heartbeats {
     pub fn new(out: Option<Duration>, inn: Option<Duration>, last_read: LastRead) -> Heartbeats {
-        let far = Duration::from_hours(24 * 365); // effectively never
         Heartbeats {
             out,
             inn,
             last_write: Instant::now(),
             last_read,
-            write_timer: Box::pin(sleep(out.unwrap_or(far))),
-            read_timer: Box::pin(sleep(inn.map_or(far, read_deadline))),
+            write_timer: out.map(|interval| Box::pin(sleep(interval))),
+            read_timer: inn.map(|interval| Box::pin(sleep(read_deadline(interval)))),
         }
     }
 
@@ -171,24 +170,27 @@ impl Heartbeats {
     /// Resolves when a heart-beat must be sent or the peer is considered dead;
     /// never resolves if heart-beating is off in both directions.
     pub async fn tick(&mut self) -> Tick {
+        if self.out.is_none() && self.inn.is_none() {
+            return std::future::pending().await;
+        }
         loop {
             tokio::select! {
-                () = self.write_timer.as_mut(), if self.out.is_some() => {
+                () = async { self.write_timer.as_mut().unwrap().as_mut().await }, if self.out.is_some() => {
                     let interval = self.out.unwrap();
                     let due = self.last_write + interval;
                     let now = Instant::now();
                     if now >= due {
-                        self.write_timer.as_mut().reset(now + interval);
+                        self.write_timer.as_mut().unwrap().as_mut().reset(now + interval);
                         return Tick::SendHeartbeat;
                     }
-                    self.write_timer.as_mut().reset(due);
+                    self.write_timer.as_mut().unwrap().as_mut().reset(due);
                 }
-                () = self.read_timer.as_mut(), if self.inn.is_some() => {
+                () = async { self.read_timer.as_mut().unwrap().as_mut().await }, if self.inn.is_some() => {
                     let due = self.last_read.get() + read_deadline(self.inn.unwrap());
                     if Instant::now() >= due {
                         return Tick::PeerDead;
                     }
-                    self.read_timer.as_mut().reset(due);
+                    self.read_timer.as_mut().unwrap().as_mut().reset(due);
                 }
                 else => std::future::pending::<()>().await,
             }

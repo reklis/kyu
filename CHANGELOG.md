@@ -8,6 +8,20 @@ change the public API.
 
 ### Performance
 
+- Bound ordinary writer drains by message and byte budgets; receipt and close
+  drains finish the queued prefix and yield between batches.
+- Group consecutive deliveries to a single queue consumer, and topic backlog
+  refills, into channel batches of at most 64 frames. Flush before releasing
+  the shard lock to preserve ordering; keep direct dispatch for round robin
+  and ordinary topic fanout.
+- Reuse the client's write-completion buffer across bursts.
+- Add `paced`, `pipeline`, and `large` load scenarios and a separate-process
+  comparison runner with broker user/kernel CPU and peak-RSS measurements.
+- Decode common header names into static strings, avoiding shared-buffer
+  reference-count updates while retaining zero-copy custom headers and values;
+  transfer the decoded buffer's ownership to the body instead of cloning it.
+- Allocate heart-beat timers only for negotiated directions and skip timer
+  selection entirely when heart-beating is disabled.
 - Reuse broker operation and acknowledgement refill buffers across bursts,
   refill queues without copying destination names, and skip splitting the
   unacknowledged-message tree when a cumulative ACK settles only its oldest

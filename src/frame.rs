@@ -9,9 +9,9 @@ use bytes::Bytes;
 
 /// An immutable UTF-8 string backed by [`Bytes`].
 ///
-/// Cloning is a reference-count bump, and the decoder hands out header names
-/// and values as slices of the frame's read buffer instead of copying each
-/// into its own allocation.
+/// Cloning shares storage. The decoder uses static storage for common header
+/// names and slices of the frame's read buffer for other unescaped fields,
+/// instead of copying each into its own allocation.
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Str(Bytes);
 

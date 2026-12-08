@@ -514,6 +514,26 @@ async fn topic_broadcasts_to_every_subscriber() {
 }
 
 #[tokio::test]
+async fn many_subscriptions_in_one_shard_are_routed() {
+    let addr = start_default_server().await;
+    let mut c = Conn::connect(addr).await;
+    for i in 0..9 {
+        c.subscribe(&format!("sub-{i}"), "/topic/many", "auto")
+            .await;
+    }
+
+    let mut p = Conn::connect(addr).await;
+    p.publish("/topic/many", "x").await;
+    let mut ids = Vec::new();
+    for _ in 0..9 {
+        let message = c.expect_command(Command::Message).await;
+        ids.push(message.header("subscription").unwrap().to_string());
+    }
+    ids.sort();
+    assert_eq!(ids, (0..9).map(|i| format!("sub-{i}")).collect::<Vec<_>>());
+}
+
+#[tokio::test]
 async fn topic_messages_without_subscribers_are_dropped() {
     let addr = start_default_server().await;
     let mut c = Conn::connect(addr).await;
@@ -1110,6 +1130,73 @@ async fn messages_queued_for_a_client_are_flushed_before_its_receipt_and_close()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn mixed_delivery_batches_precede_commit_receipt() {
+    let addr = start_default_server().await;
+    let mut c = Conn::connect(addr).await;
+    c.subscribe("sub:\n", "/queue/batches", "client").await;
+    c.send(begin("batch")).await;
+    let payload = |i: usize| vec![0; if i.is_multiple_of(5) { 128 * 1024 } else { 8 }];
+    for i in 0..600 {
+        c.send(
+            Frame::new(Command::Send)
+                .with_header("destination", "/queue/batches")
+                .with_header("transaction", "batch")
+                .with_header("x-sequence", i.to_string())
+                .with_body(payload(i)),
+        )
+        .await;
+    }
+    c.send(commit("batch").with_header("receipt", "committed"))
+        .await;
+    let mut last = None;
+    for i in 0..600 {
+        let m = c.expect_command(Command::Message).await;
+        assert_eq!(m.header("subscription"), Some("sub:\n"));
+        assert_eq!(m.header("x-sequence"), Some(i.to_string().as_str()));
+        assert_eq!(m.body.as_ref(), payload(i));
+        assert!(m.header("ack").is_some());
+        last = Some(m);
+    }
+    let receipt = c.expect_command(Command::Receipt).await;
+    assert_eq!(receipt.header("receipt-id"), Some("committed"));
+    c.send_with_receipt(ack(&last.unwrap()), "acked").await;
+    c.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_bursts_keep_each_publishers_order_across_refills() {
+    let addr = start_server(flow(|c| c.max_in_flight = 65)).await;
+    let mut consumer = Conn::connect(addr).await;
+    consumer
+        .subscribe("s", "/queue/ordered-bursts", "auto")
+        .await;
+    let mut publishers = tokio::task::JoinSet::new();
+    for publisher in 0..2 {
+        publishers.spawn(async move {
+            let mut c = Conn::connect(addr).await;
+            let mut wire = String::new();
+            for sequence in 0..600 {
+                use std::fmt::Write;
+                write!(wire, "SEND\ndestination:/queue/ordered-bursts\nx-p:{publisher}\nx-i:{sequence}\n\nx\0").unwrap();
+            }
+            c.send_raw(wire.as_bytes()).await;
+            c.disconnect().await;
+        });
+    }
+    let mut next = [0; 2];
+    for _ in 0..1_200 {
+        let m = consumer.expect_command(Command::Message).await;
+        let publisher: usize = m.header("x-p").unwrap().parse().unwrap();
+        let sequence: usize = m.header("x-i").unwrap().parse().unwrap();
+        assert_eq!(sequence, next[publisher]);
+        next[publisher] += 1;
+    }
+    assert_eq!(next, [600, 600]);
+    publishers.join_all().await;
+    consumer.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn accepts_a_burst_of_concurrent_connections() {
     // STOMP servers must support clients which rapidly connect and disconnect.
     let addr = start_default_server().await;
@@ -1357,6 +1444,9 @@ async fn commit_spanning_many_destinations_delivers_everything() {
     sub.expect_nothing().await;
     c.send_with_receipt(commit("t"), "c").await;
     let ms = receive_bodies(&mut sub, 40).await;
+    for (i, message) in ms.iter().enumerate() {
+        assert_eq!(body(message), i.to_string());
+    }
 
     // ack them all in one transaction across shards
     sub.send(begin("acks")).await;
