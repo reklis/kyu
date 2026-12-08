@@ -23,7 +23,7 @@ kyu deploys as a single container: the `kyu-server` binary on a
 Pre-built images are published to GitHub Container Registry on every push
 (`.github/workflows/docker.yml`) after passing the container health check:
 
-- `ghcr.io/reklis/kyu:0.1.2` / `ghcr.io/reklis/kyu:0.1` — release versions (recommended for production)
+- `ghcr.io/reklis/kyu:0.1.3` / `ghcr.io/reklis/kyu:0.1` — release versions (recommended for production)
 - `ghcr.io/reklis/kyu:latest` — default branch
 - `ghcr.io/reklis/kyu:<branch>` / `ghcr.io/reklis/kyu:sha-<commit>` — branch and commit builds
 
@@ -31,7 +31,7 @@ Pre-built images are published to GitHub Container Registry on every push
 # Run the latest release from GHCR
 docker run -d --name kyu --restart unless-stopped \
   -p 61613:61613 \
-  ghcr.io/reklis/kyu:0.1.2
+  ghcr.io/reklis/kyu:0.1.3
 
 # With authentication and custom heart-beats (ms)
 docker run -d --name kyu --restart unless-stopped \
@@ -39,7 +39,7 @@ docker run -d --name kyu --restart unless-stopped \
   -e KYU_LOGIN=app \
   -e KYU_PASSCODE=secret \
   -e KYU_HEARTBEAT=10000,10000 \
-  ghcr.io/reklis/kyu:0.1.2
+  ghcr.io/reklis/kyu:0.1.3
 
 # Or build locally
 docker build -t kyu .
@@ -58,7 +58,7 @@ docker build -t kyu .
 ```yaml
 services:
   kyu:
-    image: ghcr.io/reklis/kyu:0.1.2
+    image: ghcr.io/reklis/kyu:0.1.3
     restart: unless-stopped
     ports:
       - "61613:61613"
@@ -94,7 +94,7 @@ spec:
     spec:
       containers:
         - name: kyu
-          image: ghcr.io/reklis/kyu:0.1.2
+          image: ghcr.io/reklis/kyu:0.1.3
           ports:
             - containerPort: 61613
               name: stomp
@@ -191,7 +191,7 @@ Node.js, Python and Ruby examples using each language's usual STOMP library;
 
 ### Recent optimization results
 
-The current development tree includes static protocol header names, direct
+Version 0.1.3 includes static protocol header names, direct
 ownership transfer of decoded bodies, timers only for negotiated heart-beats,
 bounded writer drains, selective delivery batching, and reused client
 write-completion buffers.

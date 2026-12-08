@@ -6,8 +6,14 @@ change the public API.
 
 ## Unreleased
 
+## 0.1.3 (2026-12-07)
+
 ### Performance
 
+- Resume command and header scanning across partial reads, keeping common
+  header offsets inline and reusing capacity for larger header sets.
+- Use compact subscription storage for connections with few subscriptions
+  per shard, promoting to a hash map when the set grows.
 - Bound ordinary writer drains by message and byte budgets; receipt and close
   drains finish the queued prefix and yield between batches.
 - Group consecutive deliveries to a single queue consumer, and topic backlog
