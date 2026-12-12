@@ -7,7 +7,7 @@
 //!       --host / --login guest --passcode guest       # external broker
 //!       --server-pid PID     # measure the broker's CPU/RSS (idle, slowconsumer)
 //!
-//! Scenarios: rtt, paced, queue, large, parallel, pipeline, destinations, ack, fanout, idle,
+//! Scenarios: rtt, paced, queue, large, parallel, pipeline, destinations, ack, fanout, fanout-pipeline, idle,
 //!            slowconsumer, connections
 //! Latency is measured from just before SEND to MESSAGE arrival, using a
 //! timestamp header (so producers and consumers must share a process).
@@ -437,7 +437,7 @@ async fn slow_consumer(addr: SocketAddr, rate_per_sec: u64, run: Duration, ack: 
 }
 
 /// One producer -> topic with N subscribers (each on its own connection).
-async fn fanout(addr: SocketAddr, subscribers: usize, messages: u64) {
+async fn fanout(addr: SocketAddr, subscribers: usize, messages: u64, window: usize) {
     let dest = format!("/topic/{}", unique("fan"));
     let epoch = Instant::now();
     let lat = Arc::new(Mutex::new(Latencies::default()));
@@ -463,15 +463,25 @@ async fn fanout(addr: SocketAddr, subscribers: usize, messages: u64) {
     }
     let p = Client::connect(addr, opts()).await.unwrap();
     let start = Instant::now();
-    for _ in 0..messages {
+    let publish = || {
         let t = epoch.elapsed().as_nanos() as u64;
         p.send(
             OutgoingMessage::new(&dest)
                 .header("x-t", t.to_string())
                 .body("x".repeat(128)),
         )
-        .await
-        .unwrap();
+    };
+    if window == 1 {
+        for _ in 0..messages {
+            publish().await.unwrap();
+        }
+    } else {
+        for offset in (0..messages).step_by(window) {
+            let count = (messages - offset).min(window as u64);
+            futures::future::try_join_all((0..count).map(|_| publish()))
+                .await
+                .unwrap();
+        }
     }
     set.join_all().await;
     let elapsed = start.elapsed();
@@ -703,7 +713,13 @@ async fn main() {
     if want("fanout") {
         println!("\n[fanout] topic broadcast");
         for (subs, msgs) in [(10, 20_000), (100, 5_000), (1000, 500)] {
-            fanout(addr, subs, msgs).await;
+            fanout(addr, subs, msgs, 1).await;
+        }
+    }
+    if want("fanout-pipeline") {
+        println!("\n[fanout-pipeline] topic broadcast, up to 64 concurrent sends");
+        for (subs, msgs) in [(10, 10_000), (100, 10_000), (1000, 1000)] {
+            fanout(addr, subs, msgs, 64).await;
         }
     }
     if want("idle") {

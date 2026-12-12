@@ -386,13 +386,21 @@ struct Broker {
 #[derive(Default)]
 struct Shard {
     deliveries: Dispatch,
+    /// Consecutive SENDs to one topic, drained before the shard is unlocked.
+    broadcasts: Vec<Msg>,
     conns: HashMap<ConnId, ConnShard>,
     destinations: HashMap<String, Destination>,
 }
 
-struct DeliveryBatch {
-    first: Delivery,
-    rest: Vec<Delivery>,
+const DELIVERY_BATCH_SIZE: usize = 64;
+
+enum DeliveryBatch {
+    Individual {
+        first: Delivery,
+        rest: Vec<Delivery>,
+    },
+    /// One message list shared by eligible auto-ack subscribers.
+    Broadcast { prefix: Bytes, messages: Arc<[Msg]> },
 }
 
 /// Group consecutive deliveries to the same connection while holding a shard
@@ -408,24 +416,24 @@ impl Dispatch {
     fn send(&mut self, handle: &ConnHandle, delivery: Delivery, batchable: bool) {
         if !batchable {
             self.flush();
-            let _ = handle.tx.send(DeliveryBatch {
+            let _ = handle.tx.send(DeliveryBatch::Individual {
                 first: delivery,
                 rest: Vec::new(),
             });
             return;
         }
-        if let Some((id, _, batch)) = &mut self.pending
+        if let Some((id, _, DeliveryBatch::Individual { rest, .. })) = &mut self.pending
             && *id == handle.id
-            && batch.rest.len() < 63
+            && rest.len() < DELIVERY_BATCH_SIZE - 1
         {
-            batch.rest.push(delivery);
+            rest.push(delivery);
             return;
         }
         self.flush();
         self.pending = Some((
             handle.id,
             handle.tx.clone(),
-            DeliveryBatch {
+            DeliveryBatch::Individual {
                 first: delivery,
                 rest: Vec::new(),
             },
@@ -462,9 +470,60 @@ impl Drop for ShardGuard<'_> {
     }
 }
 
+/// Expand shared bursts at the writer, outside the shard lock.
+enum Remaining {
+    Individual(std::vec::IntoIter<Delivery>),
+    Broadcast {
+        prefix: Bytes,
+        messages: Arc<[Msg]>,
+        next: usize,
+    },
+}
+
+impl Remaining {
+    fn start(&mut self, batch: DeliveryBatch) -> Delivery {
+        match batch {
+            DeliveryBatch::Individual { first, rest } => {
+                *self = Self::Individual(rest.into_iter());
+                first
+            }
+            DeliveryBatch::Broadcast { prefix, messages } => {
+                *self = Self::Broadcast {
+                    prefix,
+                    messages,
+                    next: 0,
+                };
+                self.next().expect("nonempty broadcast")
+            }
+        }
+    }
+
+    fn next(&mut self) -> Option<Delivery> {
+        match self {
+            Self::Individual(iter) => iter.next(),
+            Self::Broadcast {
+                prefix,
+                messages,
+                next,
+            } => {
+                let delivery = Delivery {
+                    prefix: prefix.clone(),
+                    ack: None,
+                    msg: messages[*next].clone(),
+                };
+                *next += 1;
+                if *next == messages.len() {
+                    *self = Self::Individual(Vec::new().into_iter());
+                }
+                Some(delivery)
+            }
+        }
+    }
+}
+
 struct DeliveryRx {
     rx: mpsc::UnboundedReceiver<DeliveryBatch>,
-    pending: std::vec::IntoIter<Delivery>,
+    pending: Remaining,
     in_flight: Arc<AtomicUsize>,
 }
 
@@ -474,8 +533,7 @@ impl DeliveryRx {
             return Some(d);
         }
         let batch = self.rx.recv().await?;
-        self.pending = batch.rest.into_iter();
-        Some(batch.first)
+        Some(self.pending.start(batch))
     }
 
     fn try_recv(&mut self) -> Result<Delivery, mpsc::error::TryRecvError> {
@@ -483,8 +541,7 @@ impl DeliveryRx {
             return Ok(d);
         }
         let batch = self.rx.try_recv()?;
-        self.pending = batch.rest.into_iter();
-        Ok(batch.first)
+        Ok(self.pending.start(batch))
     }
 
     /// Upper bound on queued frames, including frames being written. Taking
@@ -607,6 +664,7 @@ impl Broker {
                     ops.next_if(|(s, _)| *s == shard).map(|(_, op)| op)
                 }))
                 .try_for_each(|op| sh.run_batched(&self.flow, conn, op, refills, &mut throttle));
+            sh.flush_broadcasts(&self.flow);
             sh.drain_refills(&self.flow, conn, refills);
             result?;
         }
@@ -689,7 +747,12 @@ fn can_take(flow: &FlowLimits, handle: &ConnHandle, sub: &SubState) -> bool {
 impl Shard {
     fn run(&mut self, flow: &FlowLimits, conn: ConnId, op: Op) -> Option<Throttle> {
         match op {
-            Op::Send(msg) => self.publish(flow, msg),
+            Op::Send(msg) => {
+                let throttle = self.publish(flow, msg);
+                // Transactions can move to a different shard after each op.
+                self.flush_broadcasts(flow);
+                throttle
+            }
             Op::Ack(_, seq) | Op::Nack(_, seq) => {
                 if let Some(sub_id) = self.settle_only(conn, seq) {
                     self.refill(flow, conn, &sub_id);
@@ -707,6 +770,11 @@ impl Shard {
         refills: &mut Vec<Str>,
         throttle: &mut Option<Throttle>,
     ) -> Result<(), Fatal> {
+        if let Some(last) = self.broadcasts.last()
+            && !matches!(&op, Op::Send(m) if m.destination == last.destination)
+        {
+            self.flush_broadcasts(flow);
+        }
         match op {
             Op::Send(msg) => {
                 self.drain_refills(flow, conn, refills);
@@ -748,6 +816,7 @@ impl Shard {
             subs: Subscriptions::default(),
             ack_index: HashMap::default(),
         });
+        let first = c.subs.is_empty();
         c.subs.insert(
             sub_id.clone(),
             SubState {
@@ -758,11 +827,21 @@ impl Shard {
                 backlog: VecDeque::new(),
             },
         );
-        self.destinations
+        let subscribers = &mut self
+            .destinations
             .entry(destination.to_string())
             .or_default()
-            .subscribers
-            .push((conn.id, sub_id));
+            .subscribers;
+        // Keep a connection's topic subscriptions adjacent so a burst can
+        // visit each writer once, preserving subscription order per message.
+        if !first
+            && is_topic(destination)
+            && let Some(i) = subscribers.iter().rposition(|(id, _)| *id == conn.id)
+        {
+            subscribers.insert(i + 1, (conn.id, sub_id));
+        } else {
+            subscribers.push((conn.id, sub_id));
+        }
         self.dispatch(flow, destination);
     }
 
@@ -789,28 +868,45 @@ impl Shard {
 
     fn publish(&mut self, flow: &FlowLimits, msg: Msg) -> Option<Throttle> {
         if is_topic(&msg.destination) {
-            self.broadcast(flow, &msg);
+            self.broadcasts.push(msg);
+            if self.broadcasts.len() == DELIVERY_BATCH_SIZE {
+                self.flush_broadcasts(flow);
+            }
             None
         } else {
             self.enqueue(flow, msg)
         }
     }
 
-    /// Offers a topic message to every current subscriber.
-    fn broadcast(&mut self, flow: &FlowLimits, msg: &Msg) {
-        let Shard {
-            deliveries,
-            conns,
-            destinations,
-        } = self;
-        let Some(dest) = destinations.get(msg.destination.as_str()) else {
+    /// Send all pending messages for this topic before changing destinations,
+    /// processing an acknowledgement or releasing the shard lock.
+    fn flush_broadcasts(&mut self, flow: &FlowLimits) {
+        let Some(first) = self.broadcasts.first() else {
             return;
         };
-        for (conn, sub_id) in &dest.subscribers {
-            if let Some(c) = conns.get_mut(conn) {
-                offer_topic(flow, deliveries, c, sub_id, msg);
+        let Some(dest) = self.destinations.get(first.destination.as_str()) else {
+            self.broadcasts.clear();
+            return;
+        };
+        // Avoid allocating a shared list for short runs.
+        if self.broadcasts.len() < 4 {
+            for msg in &self.broadcasts {
+                for (conn, sub_id) in &dest.subscribers {
+                    if let Some(c) = self.conns.get_mut(conn) {
+                        offer_topic(flow, &mut self.deliveries, c, sub_id, msg);
+                    }
+                }
             }
+        } else {
+            broadcast_burst(
+                flow,
+                &mut self.deliveries,
+                &mut self.conns,
+                dest,
+                &self.broadcasts,
+            );
         }
+        self.broadcasts.clear();
     }
 
     /// Queues a message and dispatches what it can. Returns a throttle if
@@ -820,6 +916,7 @@ impl Shard {
             deliveries,
             conns,
             destinations,
+            ..
         } = self;
         let dest = match destinations.get_mut(msg.destination.as_str()) {
             Some(d) => d,
@@ -860,6 +957,7 @@ impl Shard {
             deliveries,
             conns,
             destinations,
+            ..
         } = self;
         if let Some(dest) = destinations.get_mut(dest_name) {
             dispatch_dest(deliveries, flow, conns, dest);
@@ -872,6 +970,7 @@ impl Shard {
             deliveries,
             conns,
             destinations,
+            ..
         } = self;
         let Some(c) = conns.get_mut(&conn) else {
             return;
@@ -973,6 +1072,68 @@ fn dispatch_dest(
         dest.throttling = false;
         dest.space.notify_waiters();
     }
+}
+
+/// Visit each connection once. For multiple subscriptions on one connection,
+/// deliver each message to all of them before moving to the next message.
+fn broadcast_burst(
+    flow: &FlowLimits,
+    deliveries: &mut Dispatch,
+    conns: &mut HashMap<ConnId, ConnShard>,
+    dest: &Destination,
+    msgs: &[Msg],
+) {
+    // Send earlier queue deliveries before bypassing Dispatch for shared bursts.
+    deliveries.flush();
+    let mut shared = None;
+    for group in dest.subscribers.chunk_by(|a, b| a.0 == b.0) {
+        let Some(c) = conns.get_mut(&group[0].0) else {
+            continue;
+        };
+        if let [(_, sub_id)] = group
+            && offer_auto_burst(flow, c, sub_id, msgs, &mut shared)
+        {
+            continue;
+        }
+        for msg in msgs {
+            for (_, sub_id) in group {
+                offer_topic(flow, deliveries, c, sub_id, msg);
+            }
+        }
+    }
+}
+
+/// Reserve a whole burst in one operation when there is no per-message
+/// acknowledgement bookkeeping. Fall back to individual offers when space
+/// is limited, so the usual backlog policy still applies.
+fn offer_auto_burst(
+    flow: &FlowLimits,
+    c: &mut ConnShard,
+    sub_id: &Str,
+    msgs: &[Msg],
+    shared: &mut Option<Arc<[Msg]>>,
+) -> bool {
+    let Some(sub) = c.subs.get_mut(sub_id.as_str()) else {
+        return false;
+    };
+    if sub.ack != AckMode::Auto || !sub.backlog.is_empty() {
+        return false;
+    }
+    let in_flight = &c.handle.in_flight;
+    if in_flight
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(msgs.len())
+                .filter(|&n| n <= flow.max_in_flight)
+        })
+        .is_err()
+    {
+        return false;
+    }
+    let _ = c.handle.tx.send(DeliveryBatch::Broadcast {
+        prefix: sub.prefix.clone(),
+        messages: shared.get_or_insert_with(|| Arc::from(msgs)).clone(),
+    });
+    true
 }
 
 /// Delivers a topic message now, or buffers it if the subscriber is busy.
@@ -1116,7 +1277,7 @@ impl Session {
         };
         let rx = DeliveryRx {
             rx,
-            pending: Vec::new().into_iter(),
+            pending: Remaining::Individual(Vec::new().into_iter()),
             in_flight: session.handle.in_flight.clone(),
         };
         (session, rx)

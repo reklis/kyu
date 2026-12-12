@@ -514,6 +514,82 @@ async fn topic_broadcasts_to_every_subscriber() {
 }
 
 #[tokio::test]
+async fn topic_bursts_preserve_subscription_order_and_receipts() {
+    use std::fmt::Write;
+
+    let addr = start_server(flow(|c| c.shards = 1)).await;
+    let mut publisher = Conn::connect(addr).await;
+    let mut multiple = Conn::connect(addr).await;
+    let mut observer = Conn::connect(addr).await;
+    // Interleave registrations so the two subscriptions aren't consecutive.
+    multiple.subscribe("a", "/topic/burst", "auto").await;
+    publisher.subscribe("own", "/topic/burst", "auto").await;
+    multiple.subscribe("b", "/topic/burst", "client").await;
+    observer.subscribe("other", "/topic/burst", "auto").await;
+    publisher.subscribe("q", "/queue/burst", "auto").await;
+    publisher.subscribe("end", "/topic/end", "auto").await;
+
+    let mut wire = String::from("SEND\ndestination:/queue/burst\n\nfirst\0");
+    for i in 0..130 {
+        write!(wire, "SEND\ndestination:/topic/burst\n\n{i}\0").unwrap();
+    }
+    wire.push_str("SEND\ndestination:/topic/end\n\nlast\0DISCONNECT\nreceipt:bye\n\n\0");
+    publisher.send_raw(wire.as_bytes()).await;
+    assert_eq!(
+        body(&publisher.expect_command(Command::Message).await),
+        "first"
+    );
+    let mut last = None;
+    for i in 0..130 {
+        let own = publisher.expect_command(Command::Message).await;
+        assert_eq!(body(&own), i.to_string());
+        assert_eq!(own.header("subscription"), Some("own"));
+        assert_eq!(own.header("ack"), None);
+        let other = observer.expect_command(Command::Message).await;
+        assert_eq!(other.header("subscription"), Some("other"));
+        assert_eq!(other.header("message-id"), own.header("message-id"));
+        for id in ["a", "b"] {
+            let m = multiple.expect_command(Command::Message).await;
+            assert_eq!(m.header("subscription"), Some(id));
+            assert_eq!(m.header("message-id"), own.header("message-id"));
+            assert_eq!(m.header("ack").is_some(), id == "b");
+            last = Some(m);
+        }
+    }
+    multiple
+        .send_with_receipt(ack(&last.unwrap()), "settled")
+        .await;
+    assert_eq!(
+        body(&publisher.expect_command(Command::Message).await),
+        "last"
+    );
+    let receipt = publisher.expect_command(Command::Receipt).await;
+    assert_eq!(receipt.header("receipt-id"), Some("bye"));
+    publisher.expect_closed().await;
+}
+
+#[tokio::test]
+async fn topic_bursts_refill_in_order_across_in_flight_limit() {
+    use std::fmt::Write;
+
+    let addr = start_server(flow(|c| c.max_in_flight = 65)).await;
+    let mut c = Conn::connect(addr).await;
+    c.subscribe("s", "/topic/refill", "auto").await;
+    let mut wire = String::new();
+    for i in 0..300 {
+        write!(wire, "SEND\ndestination:/topic/refill\n\n{i}\0").unwrap();
+    }
+    c.send_raw(wire.as_bytes()).await;
+    for i in 0..300 {
+        assert_eq!(
+            body(&c.expect_command(Command::Message).await),
+            i.to_string()
+        );
+    }
+    c.disconnect().await;
+}
+
+#[tokio::test]
 async fn many_subscriptions_in_one_shard_are_routed() {
     let addr = start_default_server().await;
     let mut c = Conn::connect(addr).await;

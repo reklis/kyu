@@ -6,6 +6,15 @@ change the public API.
 
 ## Unreleased
 
+### Performance
+
+- Share bursts of up to 64 consecutive messages for the same topic across
+  auto-ack subscribers with enough writer capacity. Keep individual delivery
+  for short runs, explicit acknowledgements, multiple subscriptions to the
+  same topic on one connection, and subscribers with a backlog.
+- Add the `fanout-pipeline` load test for topic publishers with up to 64
+  concurrent sends.
+
 ## 0.1.3 (2026-12-07)
 
 ### Performance

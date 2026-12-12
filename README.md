@@ -5,10 +5,10 @@ server (message broker) in Rust, built on tokio.
 
 - **Spec compliant**: frame format and escaping, `content-length` and binary
   bodies, heart-beating, version negotiation, receipts, transactions and all
-  three ack modes. Built test-first; 184 tests.
-- **Measured performance**: recent optimizations reduced 128 B MESSAGE decode
-  time by about 28% and broker CPU by about 4% in an isolated batching test.
-  See [performance results and methodology](#performance).
+  three ack modes. Covered by 186 integration tests.
+- **Measured performance**: in a pipelined topic broadcast benchmark, the
+  development build used 52% less broker CPU time and 24% less peak memory
+  than 0.1.3. See [results and tradeoffs](#performance).
 - **Bounded memory**: per-subscription prefetch, per-connection write limits,
   producer throttling when a queue is full, and bounded topic buffers.
 
@@ -189,7 +189,36 @@ Node.js, Python and Ruby examples using each language's usual STOMP library;
 
 ## Performance
 
-### Recent optimization results
+### Topic bursts (unreleased)
+
+The broker groups consecutive SENDs to the same topic into batches of up to
+64 messages, without waiting for more sends. For batches of four or more,
+auto-ack subscribers can share one message list. Each writer adds its own
+subscription header. The broker still offers messages individually
+when a connection has multiple subscriptions to that topic, needs explicit
+acknowledgements, has a backlog, or lacks room for the whole burst.
+
+The table shows medians from nine alternating comparisons against 0.1.3
+per scenario. On a Ryzen AI 9 HX 370, the [comparison runner](#benchmarking-changes)
+pinned the broker to CPUs 0–3 and a fixed load generator to CPUs 4–7.
+CPU time includes user and kernel time for the whole scenario.
+
+| Scenario | CPU time before → after | Peak RSS before → after |
+|---|---:|---:|
+| `fanout-pipeline` | 0.60 → 0.29 s | 84.0 → 63.9 MiB |
+| `fanout` | 0.77 → 0.62 s | 76.0 → 65.9 MiB |
+
+Pipelined throughput changed by −1%, +4% and +2% at 10, 100 and 1,000
+subscribers. Results varied with the workload. At 100 subscribers, sequential
+publishing fell from 3.32 to 3.13 million deliveries/s while p99 latency
+improved from 4.16 to 2.53 ms.
+
+To reproduce the comparison, build the load generator from the development
+branch. Run the comparison script separately with
+`--scenarios fanout-pipeline --repeats 9` and `--scenarios fanout --repeats 9`
+so each scenario gets its own CPU and memory measurements.
+
+### Version 0.1.3 results
 
 Version 0.1.3 includes static protocol header names, direct
 ownership transfer of decoded bodies, timers only for negotiated heart-beats,
@@ -374,7 +403,7 @@ selection in the event loop.
 
 ### Writer scheduling and channel batches
 
-Normal socket drains now return after a bounded batch. Receipt and close
+In 0.1.3, normal socket drains return after a bounded batch. Receipt and close
 drains finish the already queued prefix, yielding between batches. Consecutive
 deliveries to a single queue consumer, and topic backlog refills, cross the
 channel in groups of up to 64 frames. Round-robin dispatch and ordinary topic
@@ -437,6 +466,7 @@ limit; ensure the hard limit allows the 10,000-connection scenario.
 | `paced` | Offered rates of 10k, 50k and 100k messages/s in 1ms batches |
 | `connections` | Concurrent connection setup and round trips, up to 10,000 clients |
 | `ack`, `fanout`, `destinations` | Acknowledged queues, topic broadcasts, and many-destination traffic |
+| `fanout-pipeline` | Topic broadcasts to 10, 100 and 1,000 subscribers with up to 64 concurrent sends |
 | `idle`, `slowconsumer` | Heart-beat CPU cost and buffering under consumer backpressure |
 
 `paced` measures latency from scheduled emission, including producer delays;
