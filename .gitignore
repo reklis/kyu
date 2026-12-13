@@ -1,6 +1,9 @@
 /target
 /.brokers
 # Example clients: installed dependencies and local tool state
+/examples/browser/node_modules
+/examples/browser/test-results
+/examples/browser/playwright-report
 /examples/node/node_modules
 /examples/python/.venv
 /examples/ruby/vendor

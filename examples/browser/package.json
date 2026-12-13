@@ -1,0 +1,16 @@
+{
+  "name": "kyu-example-browser",
+  "private": true,
+  "description": "Browser STOMP over WebSocket example and Playwright tests for kyu",
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "dependencies": {
+    "@stomp/stompjs": "^7.5.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.59.1"
+  }
+}

@@ -8,7 +8,7 @@ message to a queue (asking the broker for a receipt), receive it with a
 | Language | Library | Run |
 |---|---|---|
 | Node.js (WebSocket) | [`@stomp/stompjs`](https://github.com/stomp-js/stompjs) | `cd node && npm install && npm start` |
-| Browser (WebSocket) | [`@stomp/stompjs`](https://github.com/stomp-js/stompjs) | Open `browser/index.html` while `kyu-server` is running |
+| Browser (WebSocket) | [`@stomp/stompjs`](https://github.com/stomp-js/stompjs) | Open `browser/index.html`, or run Playwright tests: `cd browser && npm install && npm test` |
 | Python (TCP) | [`stomp.py`](https://github.com/jasonrbriggs/stomp.py) | `cd python && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python example.py` |
 | Ruby (TCP) | [`stomp`](https://github.com/stompgem/stomp) | `cd ruby && bundle install && bundle exec ruby example.rb` |
 
