@@ -22,6 +22,10 @@ criterion = { version = "0.8.2", features = ["async_tokio"] }
 name = "codec"
 harness = false
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 [profile.profiling]
 inherits = "release"
 debug = true

@@ -189,6 +189,43 @@ Node.js, Python and Ruby examples using each language's usual STOMP library;
 
 ## Performance
 
+### Delivery encoding, receipt coalescing and codec optimizations (unreleased)
+
+Building on the topic-burst changes below, the development build adds:
+
+- Direct delivery encoding into `Framed::write_buffer_mut()` with zero-clone
+  borrowing of shared broadcast bursts and a 64 KiB write backpressure boundary
+  (both server and client).
+- Zero-copy `write_vectored` delivery for large payloads (`>= 4 KiB`), avoiding
+  copying large bodies into per-connection write buffers.
+- Direct `RECEIPT` encoding coalesced with pending deliveries into a single
+  `write()` syscall (`Flush::BeforeReceipt`).
+- Multi-connection delivery batching during multi-op shard bursts (bypassed on
+  single-op locks), a single-subscription `ACK`/`NACK` fast path that avoids
+  `ack_index` hash map maintenance, and a reusable 4 KiB header slab for active
+  producers.
+- Codec hot-path reductions: single per-frame escape scan, `memchr2` header
+  scanning, single-pass `content-length` parsing, a 256-byte escape lookup
+  table, plus thin LTO and single-CGU release builds.
+
+Medians from alternating comparisons against commit `3954d67` using the
+[comparison runner](#benchmarking-changes) on the Ryzen AI 9 HX 370 (broker on
+CPUs 0–3, fixed load generator on CPUs 4–7):
+
+| Comparison | Before → After | Change |
+|---|---|---|
+| Core suite (`rtt queue parallel pipeline destinations ack fanout fanout-pipeline`, 3 repeats): broker user CPU | 9.93 → 8.49 s | −14.5% |
+| Core suite: broker peak RSS | 855 → 685 MiB | −20% |
+| `connections` (10,000 clients, 2 repeats): round trips/s | 186.4k → 243.2k | +30.5% |
+| `connections` (10,000 clients): p50 / p99 RTT | 5.07 / 169.1 ms → 2.64 / 113.3 ms | −48% / −33% |
+| `connections` + `paced`: broker user / kernel CPU | 1.02 / 4.88 s → 0.87 / 4.54 s | −14.7% / −7.0% |
+| Codec Criterion (`decode_headers/many`, `decode_headers/ack`) | 1.369 µs / 84.3 ns → 1.297 µs / 81.4 ns | −6.6% / −3.6% |
+
+Throughput varied by workload in the core suite (`pipeline 4 pairs` +4.1%,
+`fanout-pipeline 1000 subs` +5.6%, `ack 4×4 Client` +3.8%, `queue 16 KiB`
++2.9%, while 1 MiB `queue 1×1` was within noise / slightly lower at 3.7–3.9k/s
+vs 4.0k/s).
+
 ### Topic bursts (unreleased)
 
 The broker groups consecutive SENDs to the same topic into batches of up to

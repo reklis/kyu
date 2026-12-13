@@ -336,6 +336,7 @@ impl Client {
         let stream = TcpStream::connect(addr).await?;
         let _ = stream.set_nodelay(true);
         let mut conn: Conn = Framed::new(Activity::new(stream), StompCodec::new());
+        conn.set_backpressure_boundary(64 * 1024);
 
         conn.send(options.connect_frame()).await?;
         let connected = parse_connected(next_frame(&mut conn).await?)?;

@@ -22,7 +22,7 @@ use futures::{FutureExt, SinkExt, StreamExt};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpSocket, TcpStream, ToSocketAddrs};
 use tokio::sync::{Notify, mpsc};
-use tokio_util::codec::{Encoder, Framed};
+use tokio_util::codec::Framed;
 
 use crate::codec::{CodecError, Item, Limits, StompCodec, escape_into, put_u64, put_usize};
 use crate::frame::{Command, Frame, Str};
@@ -172,7 +172,12 @@ type Msg = Arc<StoredMessage>;
 impl StoredMessage {
     /// Encodes a SEND frame's headers for delivery. Server headers come
     /// first, so a producer cannot override them (the first value wins).
-    fn from_send(id: (ConnId, u64), destination: Str, frame: Frame) -> StoredMessage {
+    fn from_send(
+        head: &mut BytesMut,
+        id: (ConnId, u64),
+        destination: Str,
+        frame: Frame,
+    ) -> StoredMessage {
         let user = |k: &str| {
             !matches!(
                 k,
@@ -182,31 +187,38 @@ impl StoredMessage {
         let len: usize = frame
             .headers
             .iter()
+            .filter(|(k, _)| user(k))
             .map(|(k, v)| k.len() + v.len() + 2)
             .sum();
-        let mut head = BytesMut::with_capacity(len + destination.len() + 64);
+        let needed = len + destination.len() + 64;
+        // Reuse a 4 KiB slab for active producers so each message does not
+        // require its own BytesMut allocation, without bloating idle connections.
+        if head.capacity() < needed {
+            let alloc = if id.1 > 16 { needed.max(4096) } else { needed };
+            head.reserve(alloc);
+        }
         head.put_slice(b"message-id:");
-        put_u64(&mut head, id.0);
+        put_u64(head, id.0);
         head.put_u8(b'-');
-        put_u64(&mut head, id.1);
+        put_u64(head, id.1);
         head.put_slice(b"\ndestination:");
-        escape_into(&destination, &mut head);
+        escape_into(&destination, head);
         head.put_u8(b'\n');
         for (k, v) in frame.headers.iter().filter(|(k, _)| user(k)) {
-            escape_into(k, &mut head);
+            escape_into(k, head);
             head.put_u8(b':');
-            escape_into(v, &mut head);
+            escape_into(v, head);
             head.put_u8(b'\n');
         }
         if !frame.body.is_empty() {
             head.put_slice(b"content-length:");
-            put_usize(&mut head, frame.body.len());
+            put_usize(head, frame.body.len());
             head.put_u8(b'\n');
         }
         head.put_u8(b'\n');
         StoredMessage {
             destination,
-            head: head.freeze(),
+            head: head.split().freeze(),
             body: frame.body,
         }
     }
@@ -222,18 +234,43 @@ pub(crate) struct Delivery {
     msg: Msg,
 }
 
-impl Encoder<Delivery> for StompCodec {
-    type Error = CodecError;
+const LARGE_BODY: usize = 4096;
 
-    fn encode(&mut self, d: Delivery, dst: &mut BytesMut) -> Result<(), CodecError> {
-        dst.reserve(d.prefix.len() + d.msg.head.len() + d.msg.body.len() + 48);
-        dst.put_slice(&d.prefix);
-        put_ack(dst, d.ack);
-        dst.put_slice(&d.msg.head);
-        dst.put_slice(&d.msg.body);
-        dst.put_u8(0);
-        Ok(())
+enum Encoded {
+    /// Complete frame (headers + body + NULL) written into the write buffer.
+    Buffered(usize),
+    /// Headers written into the write buffer; `body` and trailing NULL are
+    /// sent via `write_vectored` without copying `body`.
+    Vectored { body: Bytes, bytes: usize },
+}
+
+/// Encodes one MESSAGE frame directly into `dst`. Large bodies are returned
+/// for zero-copy vectored writing instead of being copied into `dst`.
+fn encode_delivery(
+    prefix: &[u8],
+    ack: Option<(usize, u64)>,
+    msg: &StoredMessage,
+    dst: &mut BytesMut,
+) -> Encoded {
+    let before = dst.len();
+    if msg.body.len() >= LARGE_BODY {
+        dst.reserve(prefix.len() + msg.head.len() + 48);
+        dst.put_slice(prefix);
+        put_ack(dst, ack);
+        dst.put_slice(&msg.head);
+        let bytes = (dst.len() - before) + msg.body.len() + 1;
+        return Encoded::Vectored {
+            body: msg.body.clone(),
+            bytes,
+        };
     }
+    dst.reserve(prefix.len() + msg.head.len() + msg.body.len() + 48);
+    dst.put_slice(prefix);
+    put_ack(dst, ack);
+    dst.put_slice(&msg.head);
+    dst.put_slice(&msg.body);
+    dst.put_u8(0);
+    Encoded::Buffered(dst.len() - before)
 }
 
 fn put_ack(dst: &mut BytesMut, ack: Option<(usize, u64)>) {
@@ -355,6 +392,30 @@ impl Subscriptions {
             Subscriptions::Many(subs) => subs.is_empty(),
         }
     }
+
+    fn len(&self) -> usize {
+        match self {
+            Subscriptions::Few(subs) => subs.len(),
+            Subscriptions::Many(subs) => subs.len(),
+        }
+    }
+
+    fn single(&self) -> Option<(&Str, &SubState)> {
+        match self {
+            Subscriptions::Few(subs) if subs.len() == 1 => Some((&subs[0].0, &subs[0].1)),
+            _ => None,
+        }
+    }
+
+    fn single_mut(&mut self) -> Option<(&Str, &mut SubState)> {
+        match self {
+            Subscriptions::Few(subs) if subs.len() == 1 => {
+                let (id, sub) = &mut subs[0];
+                Some((id, sub))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -393,6 +454,7 @@ struct Shard {
 }
 
 const DELIVERY_BATCH_SIZE: usize = 64;
+const MAX_PENDING_CONNS: usize = 16;
 
 enum DeliveryBatch {
     Individual {
@@ -403,45 +465,54 @@ enum DeliveryBatch {
     Broadcast { prefix: Bytes, messages: Arc<[Msg]> },
 }
 
-/// Group consecutive deliveries to the same connection while holding a shard
-/// lock. The first delivery stays inline, so single deliveries need no Vec allocation.
+/// Group deliveries to the same connection while holding a shard lock.
+/// The first delivery stays inline, so single deliveries need no Vec allocation.
 #[derive(Default)]
 struct Dispatch {
     index: usize,
     seq: u64,
-    pending: Option<(ConnId, mpsc::UnboundedSender<DeliveryBatch>, DeliveryBatch)>,
+    pending: Vec<(ConnId, mpsc::UnboundedSender<DeliveryBatch>, DeliveryBatch)>,
 }
 
 impl Dispatch {
     fn send(&mut self, handle: &ConnHandle, delivery: Delivery, batchable: bool) {
-        if !batchable {
-            self.flush();
+        if !batchable && self.pending.is_empty() {
             let _ = handle.tx.send(DeliveryBatch::Individual {
                 first: delivery,
                 rest: Vec::new(),
             });
             return;
         }
-        if let Some((id, _, DeliveryBatch::Individual { rest, .. })) = &mut self.pending
-            && *id == handle.id
-            && rest.len() < DELIVERY_BATCH_SIZE - 1
-        {
-            rest.push(delivery);
+        if let Some((_, tx, batch)) = self.pending.iter_mut().find(|(id, _, _)| *id == handle.id) {
+            if let DeliveryBatch::Individual { rest, .. } = batch
+                && rest.len() < DELIVERY_BATCH_SIZE - 1
+            {
+                rest.push(delivery);
+                return;
+            }
+            let full = std::mem::replace(
+                batch,
+                DeliveryBatch::Individual {
+                    first: delivery,
+                    rest: Vec::new(),
+                },
+            );
+            let _ = tx.send(full);
             return;
         }
-        self.flush();
-        self.pending = Some((
-            handle.id,
-            handle.tx.clone(),
-            DeliveryBatch::Individual {
-                first: delivery,
-                rest: Vec::new(),
-            },
-        ));
+        let batch = DeliveryBatch::Individual {
+            first: delivery,
+            rest: Vec::new(),
+        };
+        if self.pending.len() >= MAX_PENDING_CONNS {
+            let _ = handle.tx.send(batch);
+        } else {
+            self.pending.push((handle.id, handle.tx.clone(), batch));
+        }
     }
 
     fn flush(&mut self) {
-        if let Some((_, tx, batch)) = self.pending.take() {
+        for (_, tx, batch) in self.pending.drain(..) {
             let _ = tx.send(batch);
         }
     }
@@ -472,7 +543,11 @@ impl Drop for ShardGuard<'_> {
 
 /// Expand shared bursts at the writer, outside the shard lock.
 enum Remaining {
-    Individual(std::vec::IntoIter<Delivery>),
+    Empty,
+    Individual {
+        first: Option<Delivery>,
+        rest: std::vec::IntoIter<Delivery>,
+    },
     Broadcast {
         prefix: Bytes,
         messages: Arc<[Msg]>,
@@ -481,41 +556,53 @@ enum Remaining {
 }
 
 impl Remaining {
-    fn start(&mut self, batch: DeliveryBatch) -> Delivery {
-        match batch {
-            DeliveryBatch::Individual { first, rest } => {
-                *self = Self::Individual(rest.into_iter());
-                first
-            }
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn load(&mut self, batch: DeliveryBatch) {
+        *self = match batch {
+            DeliveryBatch::Individual { first, rest } => Self::Individual {
+                first: Some(first),
+                rest: rest.into_iter(),
+            },
             DeliveryBatch::Broadcast { prefix, messages } => {
-                *self = Self::Broadcast {
+                debug_assert!(!messages.is_empty());
+                Self::Broadcast {
                     prefix,
                     messages,
                     next: 0,
-                };
-                self.next().expect("nonempty broadcast")
+                }
             }
-        }
+        };
     }
 
-    fn next(&mut self) -> Option<Delivery> {
+    fn encode_next(&mut self, dst: &mut BytesMut) -> Option<Encoded> {
         match self {
-            Self::Individual(iter) => iter.next(),
+            Self::Empty => None,
+            Self::Individual { first, rest } => {
+                let d = first.take().or_else(|| rest.next());
+                let Some(d) = d else {
+                    *self = Self::Empty;
+                    return None;
+                };
+                if rest.len() == 0 {
+                    *self = Self::Empty;
+                }
+                Some(encode_delivery(&d.prefix, d.ack, &d.msg, dst))
+            }
             Self::Broadcast {
                 prefix,
                 messages,
                 next,
             } => {
-                let delivery = Delivery {
-                    prefix: prefix.clone(),
-                    ack: None,
-                    msg: messages[*next].clone(),
-                };
+                // Borrow directly without cloning prefix or Arc<StoredMessage>.
+                let encoded = encode_delivery(prefix, None, &messages[*next], dst);
                 *next += 1;
                 if *next == messages.len() {
-                    *self = Self::Individual(Vec::new().into_iter());
+                    *self = Self::Empty;
                 }
-                Some(delivery)
+                Some(encoded)
             }
         }
     }
@@ -528,20 +615,26 @@ struct DeliveryRx {
 }
 
 impl DeliveryRx {
-    async fn recv(&mut self) -> Option<Delivery> {
-        if let Some(d) = self.pending.next() {
-            return Some(d);
+    /// Waits until at least one delivery is ready to be encoded, returning
+    /// `false` if the channel is closed.
+    async fn recv_ready(&mut self) -> bool {
+        if !self.pending.is_empty() {
+            return true;
         }
-        let batch = self.rx.recv().await?;
-        Some(self.pending.start(batch))
+        let Some(batch) = self.rx.recv().await else {
+            return false;
+        };
+        self.pending.load(batch);
+        true
     }
 
-    fn try_recv(&mut self) -> Result<Delivery, mpsc::error::TryRecvError> {
-        if let Some(d) = self.pending.next() {
-            return Ok(d);
+    fn try_encode_next(&mut self, dst: &mut BytesMut) -> Option<Encoded> {
+        if let Some(e) = self.pending.encode_next(dst) {
+            return Some(e);
         }
-        let batch = self.rx.try_recv()?;
-        Ok(self.pending.start(batch))
+        let batch = self.rx.try_recv().ok()?;
+        self.pending.load(batch);
+        self.pending.encode_next(dst)
     }
 
     /// Upper bound on queued frames, including frames being written. Taking
@@ -657,13 +750,22 @@ impl Broker {
     ) -> Result<Option<Throttle>, Fatal> {
         let mut throttle = None;
         let mut ops = ops.drain(..).map(|op| (self.op_shard(&op), op)).peekable();
-        while let Some((shard, first)) = ops.next() {
+        while let Some((shard, mut current)) = ops.next() {
             let mut sh = self.lock(shard);
-            let result = std::iter::once(first)
-                .chain(std::iter::from_fn(|| {
-                    ops.next_if(|(s, _)| *s == shard).map(|(_, op)| op)
-                }))
-                .try_for_each(|op| sh.run_batched(&self.flow, conn, op, refills, &mut throttle));
+            let mut result = Ok(());
+            loop {
+                let more = ops.peek().is_some_and(|(s, _)| *s == shard);
+                if let Err(e) =
+                    sh.run_batched(&self.flow, conn, current, refills, &mut throttle, more)
+                {
+                    result = Err(e);
+                    break;
+                }
+                match ops.next_if(|(s, _)| *s == shard) {
+                    Some((_, next)) => current = next,
+                    None => break,
+                }
+            }
             sh.flush_broadcasts(&self.flow);
             sh.drain_refills(&self.flow, conn, refills);
             result?;
@@ -717,10 +819,12 @@ impl Broker {
     }
 
     fn is_outstanding(&self, conn: ConnId, shard: usize, seq: u64) -> bool {
-        self.lock(shard)
-            .conns
-            .get(&conn)
-            .is_some_and(|c| c.ack_index.contains_key(&seq))
+        self.lock(shard).conns.get(&conn).is_some_and(|c| {
+            c.subs.single().map_or_else(
+                || c.ack_index.contains_key(&seq),
+                |(_, sub)| sub.unacked.contains_key(&seq),
+            )
+        })
     }
 
     /// Called when a connection that hit its in-flight limit has room again.
@@ -748,7 +852,7 @@ impl Shard {
     fn run(&mut self, flow: &FlowLimits, conn: ConnId, op: Op) -> Option<Throttle> {
         match op {
             Op::Send(msg) => {
-                let throttle = self.publish(flow, msg);
+                let throttle = self.publish(flow, msg, false);
                 // Transactions can move to a different shard after each op.
                 self.flush_broadcasts(flow);
                 throttle
@@ -769,6 +873,7 @@ impl Shard {
         op: Op,
         refills: &mut Vec<Str>,
         throttle: &mut Option<Throttle>,
+        batchable: bool,
     ) -> Result<(), Fatal> {
         if let Some(last) = self.broadcasts.last()
             && !matches!(&op, Op::Send(m) if m.destination == last.destination)
@@ -778,7 +883,7 @@ impl Shard {
         match op {
             Op::Send(msg) => {
                 self.drain_refills(flow, conn, refills);
-                if let Some(t) = self.publish(flow, msg) {
+                if let Some(t) = self.publish(flow, msg, batchable) {
                     *throttle = Some(t);
                 }
             }
@@ -817,6 +922,13 @@ impl Shard {
             ack_index: HashMap::default(),
         });
         let first = c.subs.is_empty();
+        // When transitioning from 1 to 2 subscriptions in this shard, backfill
+        // ack_index from the single subscription's unacked messages.
+        if let Some((existing_id, existing_sub)) = c.subs.single() {
+            for &seq in existing_sub.unacked.keys() {
+                c.ack_index.insert(seq, existing_id.clone());
+            }
+        }
         c.subs.insert(
             sub_id.clone(),
             SubState {
@@ -850,8 +962,12 @@ impl Shard {
             return;
         };
         let Some(sub) = c.subs.remove(id) else { return };
-        for seq in sub.unacked.keys() {
-            c.ack_index.remove(seq);
+        if c.subs.len() <= 1 {
+            c.ack_index.clear();
+        } else {
+            for seq in sub.unacked.keys() {
+                c.ack_index.remove(seq);
+            }
         }
         let dest = self
             .destinations
@@ -866,7 +982,7 @@ impl Shard {
         self.dispatch(flow, &sub.destination);
     }
 
-    fn publish(&mut self, flow: &FlowLimits, msg: Msg) -> Option<Throttle> {
+    fn publish(&mut self, flow: &FlowLimits, msg: Msg, batchable: bool) -> Option<Throttle> {
         if is_topic(&msg.destination) {
             self.broadcasts.push(msg);
             if self.broadcasts.len() == DELIVERY_BATCH_SIZE {
@@ -874,7 +990,7 @@ impl Shard {
             }
             None
         } else {
-            self.enqueue(flow, msg)
+            self.enqueue(flow, msg, batchable)
         }
     }
 
@@ -911,7 +1027,7 @@ impl Shard {
 
     /// Queues a message and dispatches what it can. Returns a throttle if
     /// the queue is now full.
-    fn enqueue(&mut self, flow: &FlowLimits, msg: Msg) -> Option<Throttle> {
+    fn enqueue(&mut self, flow: &FlowLimits, msg: Msg, batchable: bool) -> Option<Throttle> {
         let Shard {
             deliveries,
             conns,
@@ -926,7 +1042,7 @@ impl Shard {
         };
         // Fast path: nothing pending and a subscriber can take it immediately.
         if dest.pending.is_empty() && !dest.subscribers.is_empty() {
-            match try_deliver_one(deliveries, flow, conns, dest, msg) {
+            match try_deliver_one(deliveries, flow, conns, dest, msg, batchable) {
                 Ok(()) => return None,
                 Err(msg) => dest.pending.push_back(msg),
             }
@@ -975,6 +1091,7 @@ impl Shard {
         let Some(c) = conns.get_mut(&conn) else {
             return;
         };
+        let multi_sub = c.subs.len() > 1;
         let Some(sub) = c.subs.get_mut(sub_id.as_str()) else {
             return;
         };
@@ -984,7 +1101,7 @@ impl Shard {
                 deliver_sub(
                     deliveries,
                     &c.handle,
-                    &mut c.ack_index,
+                    multi_sub.then_some(&mut c.ack_index),
                     sub_id,
                     sub,
                     msg,
@@ -1001,23 +1118,39 @@ impl Shard {
     /// id so the caller can refill it.
     fn settle_only(&mut self, conn: ConnId, seq: u64) -> Option<Str> {
         let c = self.conns.get_mut(&conn)?;
+        if let Some((sub_id, sub)) = c.subs.single_mut() {
+            settle_sub(sub, None, seq)?;
+            return Some(sub_id.clone());
+        }
         let sub_id = c.ack_index.remove(&seq)?;
         let sub = c.subs.get_mut(sub_id.as_str())?;
-        match sub.ack {
-            // When ACKs arrive in order, cumulative mode often settles just
-            // one message. Don't split and rebuild the tree for that case.
-            AckMode::Client if sub.unacked.first_key_value().is_some_and(|(&s, _)| s < seq) => {
-                let later = sub.unacked.split_off(&(seq + 1));
-                let settled = std::mem::replace(&mut sub.unacked, later);
+        settle_sub(sub, Some(&mut c.ack_index), seq)?;
+        Some(sub_id)
+    }
+}
+
+fn settle_sub(
+    sub: &mut SubState,
+    ack_index: Option<&mut HashMap<u64, Str>>,
+    seq: u64,
+) -> Option<()> {
+    match sub.ack {
+        // When ACKs arrive in order, cumulative mode often settles just
+        // one message. Don't split and rebuild the tree for that case.
+        AckMode::Client if sub.unacked.first_key_value().is_some_and(|(&s, _)| s < seq) => {
+            if !sub.unacked.contains_key(&seq) {
+                return None;
+            }
+            let later = sub.unacked.split_off(&(seq + 1));
+            let settled = std::mem::replace(&mut sub.unacked, later);
+            if let Some(ack_index) = ack_index {
                 for earlier in settled.keys() {
-                    c.ack_index.remove(earlier);
+                    ack_index.remove(earlier);
                 }
             }
-            _ => {
-                sub.unacked.remove(&seq);
-            }
+            Some(())
         }
-        Some(sub_id)
+        _ => sub.unacked.remove(&seq).map(drop),
     }
 }
 
@@ -1029,26 +1162,29 @@ fn try_deliver_one(
     conns: &mut HashMap<ConnId, ConnShard>,
     dest: &mut Destination,
     msg: Msg,
+    batchable: bool,
 ) -> Result<(), Msg> {
     let n = dest.subscribers.len();
     for i in 0..n {
         let idx = (dest.next + i) % n;
         let (conn, sub_id) = &dest.subscribers[idx];
-        if let Some(c) = conns.get_mut(conn)
-            && let Some(sub) = c.subs.get_mut(sub_id.as_str())
-            && can_take(flow, &c.handle, sub)
-        {
-            dest.next = idx + 1;
-            deliver_sub(
-                deliveries,
-                &c.handle,
-                &mut c.ack_index,
-                sub_id,
-                sub,
-                msg,
-                n == 1,
-            );
-            return Ok(());
+        if let Some(c) = conns.get_mut(conn) {
+            let multi_sub = c.subs.len() > 1;
+            if let Some(sub) = c.subs.get_mut(sub_id.as_str())
+                && can_take(flow, &c.handle, sub)
+            {
+                dest.next = idx + 1;
+                deliver_sub(
+                    deliveries,
+                    &c.handle,
+                    multi_sub.then_some(&mut c.ack_index),
+                    sub_id,
+                    sub,
+                    msg,
+                    batchable,
+                );
+                return Ok(());
+            }
         }
     }
     Err(msg)
@@ -1063,7 +1199,8 @@ fn dispatch_dest(
 ) {
     while !dest.pending.is_empty() && !dest.subscribers.is_empty() {
         let msg = dest.pending.pop_front().unwrap();
-        if let Err(msg) = try_deliver_one(deliveries, flow, conns, dest, msg) {
+        let batchable = !dest.pending.is_empty();
+        if let Err(msg) = try_deliver_one(deliveries, flow, conns, dest, msg, batchable) {
             dest.pending.push_front(msg);
             break;
         }
@@ -1144,6 +1281,7 @@ fn offer_topic(
     sub_id: &Str,
     msg: &Msg,
 ) {
+    let multi_sub = c.subs.len() > 1;
     let Some(sub) = c.subs.get_mut(sub_id.as_str()) else {
         return;
     };
@@ -1151,7 +1289,7 @@ fn offer_topic(
         deliver_sub(
             deliveries,
             &c.handle,
-            &mut c.ack_index,
+            multi_sub.then_some(&mut c.ack_index),
             sub_id,
             sub,
             msg.clone(),
@@ -1168,7 +1306,7 @@ fn offer_topic(
 fn deliver_sub(
     deliveries: &mut Dispatch,
     handle: &ConnHandle,
-    ack_index: &mut HashMap<u64, Str>,
+    ack_index: Option<&mut HashMap<u64, Str>>,
     sub_id: &Str,
     sub: &mut SubState,
     msg: Msg,
@@ -1179,7 +1317,9 @@ fn deliver_sub(
     } else {
         deliveries.seq += 1;
         sub.unacked.insert(deliveries.seq, msg.clone());
-        ack_index.insert(deliveries.seq, sub_id.clone());
+        if let Some(ack_index) = ack_index {
+            ack_index.insert(deliveries.seq, sub_id.clone());
+        }
         Some((deliveries.index, deliveries.seq))
     };
     handle.in_flight.fetch_add(1, Ordering::Relaxed);
@@ -1250,6 +1390,8 @@ struct Session {
     batch: Vec<Op>,
     /// Scratch space for the subscriptions to refill after batched ACKs.
     refills: Vec<Str>,
+    /// Reusable slab for encoding `StoredMessage` headers without per-message allocs.
+    head_buf: BytesMut,
 }
 
 enum Flow {
@@ -1274,10 +1416,11 @@ impl Session {
             messages: 0,
             batch: Vec::new(),
             refills: Vec::new(),
+            head_buf: BytesMut::new(),
         };
         let rx = DeliveryRx {
             rx,
-            pending: Remaining::Individual(Vec::new().into_iter()),
+            pending: Remaining::Empty,
             in_flight: session.handle.in_flight.clone(),
         };
         (session, rx)
@@ -1288,6 +1431,7 @@ impl Session {
             Activity::new(stream),
             StompCodec::with_limits(config.limits),
         );
+        conn.set_backpressure_boundary(64 * 1024);
         let (hb_out, hb_in) = match accept_connect(&mut conn, &config).await {
             Ok(Some(heartbeats)) => heartbeats,
             Ok(None) => return,
@@ -1318,10 +1462,9 @@ impl Session {
                         break outcome;
                     }
                 }
-                Some(frame) = rx.recv() => {
-                    if conn.feed(frame).await.is_err() { break Ok(()); }
+                true = rx.recv_ready() => {
                     match flush_queued(&mut conn, &mut rx, Flush::Batch).await {
-                        Ok(n) => session.written(n + 1),
+                        Ok(n) => session.written(n),
                         Err(_) => break Ok(()),
                     }
                     hb.wrote();
@@ -1408,18 +1551,24 @@ impl Session {
             Ok(flow) => matches!(flow, Flow::Close),
             Err(fatal) => return Some(self.end(Err(with_receipt(fatal, receipt)))),
         };
-        // Deliveries caused by this or earlier frames go out first.
-        if (receipt.is_some() || close)
-            && let Some(outcome) = self.write_pending(conn, rx, hb).await
-        {
-            return Some(outcome.map_err(|f| with_receipt(f, receipt)));
-        }
+        // Deliveries caused by this or earlier frames go out first. When a
+        // receipt follows, keep the last delivery chunk in the write buffer so
+        // deliveries and RECEIPT go out in one write() syscall.
         if let Some(r) = receipt {
-            let rf = Frame::new(Command::Receipt).with_header(Str::from_static("receipt-id"), r);
-            if conn.send(rf).await.is_err() {
+            if let Some(outcome) = self.write_pending_inner(conn, rx, hb, false).await {
+                return Some(outcome.map_err(|f| with_receipt(f, Some(r))));
+            }
+            let dst = conn.write_buffer_mut();
+            dst.reserve(r.len() + 24);
+            dst.put_slice(b"RECEIPT\nreceipt-id:");
+            escape_into(&r, dst);
+            dst.put_slice(b"\n\n\0");
+            if SinkExt::<Frame>::flush(conn).await.is_err() {
                 return Some(Ok(()));
             }
             hb.wrote();
+        } else if close && let Some(outcome) = self.write_pending(conn, rx, hb).await {
+            return Some(outcome);
         }
         close.then_some(Ok(()))
     }
@@ -1438,14 +1587,31 @@ impl Session {
         rx: &mut DeliveryRx,
         hb: &mut Heartbeats,
     ) -> Option<Result<(), Fatal>> {
+        self.write_pending_inner(conn, rx, hb, true).await
+    }
+
+    async fn write_pending_inner(
+        &mut self,
+        conn: &mut Conn,
+        rx: &mut DeliveryRx,
+        hb: &mut Heartbeats,
+        flush_final: bool,
+    ) -> Option<Result<(), Fatal>> {
         if let Err(fatal) = self.flush_batch() {
             return Some(Err(fatal));
         }
-        match flush_queued(conn, rx, Flush::Pending).await {
+        let mode = if flush_final {
+            Flush::Pending
+        } else {
+            Flush::BeforeReceipt
+        };
+        match flush_queued(conn, rx, mode).await {
             Ok(0) => None,
             Ok(n) => {
                 self.written(n);
-                hb.wrote();
+                if flush_final {
+                    hb.wrote();
+                }
                 None
             }
             Err(_) => Some(Ok(())),
@@ -1505,11 +1671,26 @@ impl Session {
     }
 
     fn on_send(&mut self, frame: Frame) -> Result<(), Fatal> {
-        required(&frame, "destination")?;
-        let destination = frame.header_value("destination").unwrap().clone();
-        let tx = frame.header("transaction").map(str::to_string);
+        let mut destination = None;
+        let mut tx = None;
+        for (k, v) in &frame.headers {
+            if destination.is_none() && k == "destination" {
+                destination = Some(v.clone());
+            } else if tx.is_none() && k == "transaction" {
+                tx = Some(v.as_str().to_owned());
+            }
+        }
+        let destination = destination.ok_or_else(|| {
+            Fatal::new("missing required header 'destination'")
+                .detail("SEND frames require a 'destination' header")
+        })?;
         self.messages += 1;
-        let msg = StoredMessage::from_send((self.handle.id, self.messages), destination, frame);
+        let msg = StoredMessage::from_send(
+            &mut self.head_buf,
+            (self.handle.id, self.messages),
+            destination,
+            frame,
+        );
         self.submit(tx, Op::Send(Arc::new(msg)))
     }
 
@@ -1684,8 +1865,41 @@ fn handshake(f: &Frame, config: &ServerConfig) -> Result<Heartbeating, Fatal> {
 enum Flush {
     /// Return to the connection's event loop after one bounded batch.
     Batch,
-    /// Flush the queued prefix before a receipt or close, yielding between batches.
+    /// Flush the queued prefix before a close, yielding between batches.
     Pending,
+    /// Like `Pending`, but leave the final buffered chunk unflushed so the
+    /// caller can append a RECEIPT and flush both in one write.
+    BeforeReceipt,
+}
+
+/// Writes `conn.write_buffer()`, `body`, and a trailing NULL byte in vectored
+/// I/O calls without copying `body` into the write buffer.
+async fn write_vectored_frame(conn: &mut Conn, body: &[u8]) -> io::Result<()> {
+    let nul = [0u8; 1];
+    let mut head = std::mem::take(conn.write_buffer_mut());
+    let mut slices = [
+        io::IoSlice::new(&head),
+        io::IoSlice::new(body),
+        io::IoSlice::new(&nul),
+    ];
+    let mut active = &mut slices[..];
+    let res = async {
+        while !active.is_empty() {
+            let n = conn.get_mut().write_vectored(active).await?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole vectored frame",
+                ));
+            }
+            io::IoSlice::advance_slices(&mut active, n);
+        }
+        Ok(())
+    }
+    .await;
+    head.clear();
+    *conn.write_buffer_mut() = head;
+    res
 }
 
 /// Bound each drain by a snapshot of outstanding deliveries, so concurrent
@@ -1697,20 +1911,39 @@ async fn flush_queued(
 ) -> Result<usize, CodecError> {
     const BATCH: usize = 256;
     const BYTES: usize = 4 * 1024 * 1024;
+    const WRITE_CHUNK: usize = 64 * 1024;
     let pending = rx.len();
+    if pending == 0 && rx.pending.is_empty() {
+        return Ok(0);
+    }
     let mut total = 0;
     loop {
         let mut n = 0;
         let mut bytes = 0;
         while n < BATCH && bytes < BYTES && total + n < pending {
-            let Ok(frame) = rx.try_recv() else { break };
-            bytes += frame.prefix.len() + frame.msg.head.len() + frame.msg.body.len() + 48;
-            conn.feed(frame).await?;
+            let Some(encoded) = rx.try_encode_next(conn.write_buffer_mut()) else {
+                break;
+            };
             n += 1;
+            match encoded {
+                Encoded::Buffered(written) => {
+                    bytes += written;
+                    if conn.write_buffer().len() >= WRITE_CHUNK {
+                        SinkExt::<Frame>::flush(conn).await?;
+                    }
+                }
+                Encoded::Vectored { body, bytes: b } => {
+                    bytes += b;
+                    write_vectored_frame(conn, &body).await?;
+                }
+            }
         }
-        SinkExt::<Frame>::flush(conn).await?;
         total += n;
-        if n == 0 || total >= pending || matches!(mode, Flush::Batch) {
+        let done = n == 0 || total >= pending || matches!(mode, Flush::Batch);
+        if !conn.write_buffer().is_empty() && (!done || !matches!(mode, Flush::BeforeReceipt)) {
+            SinkExt::<Frame>::flush(conn).await?;
+        }
+        if done {
             return Ok(total);
         }
         tokio::task::yield_now().await;

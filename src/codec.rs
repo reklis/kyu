@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use memchr::memchr;
+use memchr::{memchr, memchr2};
 use smallvec::SmallVec;
 use tokio_util::codec::{Decoder, Encoder};
 
@@ -224,12 +224,19 @@ impl PendingFrame {
         if self.lines.len() >= limits.max_headers {
             return Err(CodecError::TooManyHeaders);
         }
-        if memchr(b'\r', line).is_some() {
-            return Err(CodecError::MalformedHeader("bare carriage return".into()));
-        }
-        let colon = match memchr(b':', line) {
-            Some(0) => return Err(CodecError::MalformedHeader("empty header name".into())),
-            Some(colon) => colon,
+        let colon = match memchr2(b':', b'\r', line) {
+            Some(0) if line[0] == b':' => {
+                return Err(CodecError::MalformedHeader("empty header name".into()));
+            }
+            Some(i) if line[i] == b'\r' => {
+                return Err(CodecError::MalformedHeader("bare carriage return".into()));
+            }
+            Some(colon) => {
+                if memchr(b'\r', &line[colon + 1..]).is_some() {
+                    return Err(CodecError::MalformedHeader("bare carriage return".into()));
+                }
+                colon
+            }
             None => {
                 let line = String::from_utf8_lossy(line).into();
                 return Err(CodecError::MalformedHeader(line));
@@ -277,7 +284,9 @@ impl PendingFrame {
             .get(..self.command_end - 1)
             .ok_or(CodecError::InvalidUtf8)?;
         let command = Command::parse(line.strip_suffix('\r').unwrap_or(line));
-        let headers = self.slice_headers(&raw, head, command.escapes_headers())?;
+        let has_escape = command.escapes_headers()
+            && memchr(b'\\', &raw[self.command_end..self.line_start]).is_some();
+        let headers = self.slice_headers(&raw, has_escape)?;
         // Transfer the remaining ownership to the body instead of cloning a
         // slice and immediately dropping raw (two atomic refcount updates).
         raw.advance(self.line_start);
@@ -289,19 +298,14 @@ impl PendingFrame {
         }))
     }
 
-    fn slice_headers(
-        &self,
-        raw: &Bytes,
-        head: &str,
-        escaped: bool,
-    ) -> Result<Vec<(Str, Str)>, CodecError> {
+    fn slice_headers(&self, raw: &Bytes, has_escape: bool) -> Result<Vec<(Str, Str)>, CodecError> {
         let mut headers = Vec::with_capacity(self.lines.len());
         let mut start = self.command_end;
         for &HeaderLine { colon, newline } in &self.lines {
             let end = newline - usize::from(raw[newline - 1] == b'\r');
             headers.push((
-                header_name(raw, head, start..colon, escaped)?,
-                header_field(raw, head, colon + 1..end, escaped)?,
+                header_name(raw, start..colon, has_escape)?,
+                header_field(raw, colon + 1..end, has_escape)?,
             ));
             start = newline + 1;
         }
@@ -311,12 +315,7 @@ impl PendingFrame {
 
 /// Common names need no ownership of the read buffer, avoiding atomic
 /// reference-count updates when these strings are cloned or dropped.
-fn header_name(
-    raw: &Bytes,
-    head: &str,
-    range: Range<usize>,
-    escaped: bool,
-) -> Result<Str, CodecError> {
+fn header_name(raw: &Bytes, range: Range<usize>, has_escape: bool) -> Result<Str, CodecError> {
     let common = match &raw[range.clone()] {
         b"destination" => Some("destination"),
         b"content-length" => Some("content-length"),
@@ -332,36 +331,38 @@ fn header_name(
     if let Some(s) = common {
         return Ok(Str::from_static(s));
     }
-    header_field(raw, head, range, escaped)
+    header_field(raw, range, has_escape)
 }
 
 /// A custom header name or a value: a shared slice, or unescaped text.
-fn header_field(
-    raw: &Bytes,
-    head: &str,
-    range: Range<usize>,
-    escaped: bool,
-) -> Result<Str, CodecError> {
-    let bytes = head
-        .get(range.clone())
-        .ok_or(CodecError::InvalidUtf8)?
-        .as_bytes();
-    if escaped && bytes.contains(&b'\\') {
-        unescape(bytes).map(Str::from)
-    } else {
-        // SAFETY: get checked the range against the UTF-8 header block of raw.
-        Ok(unsafe { Str::from_utf8_unchecked(raw.slice(range)) })
+fn header_field(raw: &Bytes, range: Range<usize>, has_escape: bool) -> Result<Str, CodecError> {
+    // Caller validated UTF-8 on the whole head, and every range boundary is an
+    // ASCII delimiter (`\n`, `:`, `\r`), so `range` is on UTF-8 char boundaries.
+    if has_escape {
+        let bytes = &raw[range.clone()];
+        if memchr(b'\\', bytes).is_some() {
+            return unescape(bytes).map(Str::from);
+        }
     }
+    // SAFETY: head is valid UTF-8 and range boundaries are ASCII delimiters.
+    Ok(unsafe { Str::from_utf8_unchecked(raw.slice(range)) })
 }
 
 fn parse_content_length(v: &[u8]) -> Result<usize, CodecError> {
-    if v.is_empty() || !v.iter().all(u8::is_ascii_digit) {
+    if v.is_empty() {
         return Err(CodecError::InvalidContentLength);
     }
-    std::str::from_utf8(v)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .ok_or(CodecError::InvalidContentLength)
+    let mut n: usize = 0;
+    for &b in v {
+        if !b.is_ascii_digit() {
+            return Err(CodecError::InvalidContentLength);
+        }
+        n = n
+            .checked_mul(10)
+            .and_then(|n| n.checked_add(usize::from(b - b'0')))
+            .ok_or(CodecError::InvalidContentLength)?;
+    }
+    Ok(n)
 }
 
 fn trim_cr(line: &[u8]) -> &[u8] {
@@ -413,22 +414,28 @@ pub(crate) fn put_usize(dst: &mut BytesMut, n: usize) {
     put_u64(dst, u64::try_from(n).unwrap_or(u64::MAX));
 }
 
-fn needs_escape(b: u8) -> bool {
-    matches!(b, b'\\' | b'\r' | b'\n' | b':')
-}
+const ESCAPE_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'\\' as usize] = b'\\';
+    t[b'\r' as usize] = b'r';
+    t[b'\n' as usize] = b'n';
+    t[b':' as usize] = b'c';
+    t
+};
 
 pub(crate) fn escape_into(s: &str, dst: &mut BytesMut) {
-    if !s.bytes().any(needs_escape) {
-        dst.put_slice(s.as_bytes());
+    let bytes = s.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| ESCAPE_LUT[usize::from(b)] != 0) else {
+        dst.put_slice(bytes);
         return;
-    }
-    for b in s.bytes() {
-        match b {
-            b'\\' => dst.put_slice(b"\\\\"),
-            b'\r' => dst.put_slice(b"\\r"),
-            b'\n' => dst.put_slice(b"\\n"),
-            b':' => dst.put_slice(b"\\c"),
-            _ => dst.put_u8(b),
+    };
+    dst.put_slice(&bytes[..first]);
+    for &b in &bytes[first..] {
+        let esc = ESCAPE_LUT[usize::from(b)];
+        if esc == 0 {
+            dst.put_u8(b);
+        } else {
+            dst.put_slice(&[b'\\', esc]);
         }
     }
 }
