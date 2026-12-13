@@ -5,3 +5,5 @@ pub mod codec;
 pub mod frame;
 pub mod server;
 mod transport;
+#[cfg(feature = "ws")]
+mod ws;

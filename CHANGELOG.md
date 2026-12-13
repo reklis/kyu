@@ -6,6 +6,14 @@ change the public API.
 
 ## Unreleased
 
+### Added
+
+- STOMP 1.2 over WebSocket (`ws://`), enabled by default via the `ws` Cargo
+  feature (`tokio-tungstenite`). The server auto-detects WebSocket upgrades on
+  the same listening port (negotiating `v12.stomp` / `stomp` subprotocols),
+  `Client::connect_ws` connects over WebSocket, and `examples/` includes
+  browser and Node.js WebSocket examples.
+
 ## 0.2.0 (2026-12-13)
 
 ### Performance

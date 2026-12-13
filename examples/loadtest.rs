@@ -2,7 +2,9 @@
 //!
 //!   cargo run --release --example loadtest                 # all scenarios, in-process server
 //!   cargo run --release --example loadtest -- queue fanout # pick scenarios
+//!   cargo run --release --example loadtest -- --ws         # STOMP over WebSocket
 //!   cargo run --release --example loadtest -- --addr 127.0.0.1:61613
+//!   cargo run --release --example loadtest -- --addr 127.0.0.1:15674 --ws --ws-path /ws
 //!   cargo run --release --example loadtest -- --addr 127.0.0.1:61613 \
 //!       --host / --login guest --passcode guest       # external broker
 //!       --server-pid PID     # measure the broker's CPU/RSS (idle, slowconsumer)
@@ -48,6 +50,17 @@ fn unique(prefix: &str) -> String {
 
 /// CONNECT settings for external brokers: `--host`, `--login`, `--passcode`.
 static CONNECT: OnceLock<(String, Option<(String, String)>)> = OnceLock::new();
+
+/// When set (`--ws`), connect over WebSocket using this path (default `/stomp`).
+static WS_PATH: OnceLock<String> = OnceLock::new();
+
+async fn connect(addr: SocketAddr, options: ConnectOptions) -> Result<Client, kyu::client::Error> {
+    #[cfg(feature = "ws")]
+    if let Some(path) = WS_PATH.get() {
+        return Client::connect_ws(&format!("ws://{addr}{path}"), options).await;
+    }
+    Client::connect(addr, options).await
+}
 
 fn opts() -> ConnectOptions {
     let (host, creds) = CONNECT.get_or_init(|| ("localhost".into(), None));
@@ -124,7 +137,7 @@ async fn queue(
     let mut cons = JoinSet::new();
     let mut subs = Vec::new();
     for _ in 0..consumers {
-        let c = Client::connect(addr, opts()).await.unwrap();
+        let c = connect(addr, opts()).await.unwrap();
         let sub = c.subscribe(&dest, ack).await.unwrap();
         subs.push((c, sub));
     }
@@ -165,7 +178,7 @@ async fn queue(
         let dest = dest.clone();
         let body = body.clone();
         prods.spawn(async move {
-            let c = Client::connect(addr, opts()).await.unwrap();
+            let c = connect(addr, opts()).await.unwrap();
             for _ in 0..per {
                 let t = epoch.elapsed().as_nanos() as u64;
                 c.send(
@@ -205,9 +218,9 @@ async fn parallel(addr: SocketAddr, pairs: usize, per_pair: u64, window: usize) 
     let mut ready = Vec::new();
     for _ in 0..pairs {
         let dest = format!("/queue/{}", unique("par"));
-        let c = Client::connect(addr, opts()).await.unwrap();
+        let c = connect(addr, opts()).await.unwrap();
         let sub = c.subscribe(&dest, AckMode::Auto).await.unwrap();
-        let p = Client::connect(addr, opts()).await.unwrap();
+        let p = connect(addr, opts()).await.unwrap();
         ready.push((dest, c, sub, p));
     }
     let body = bytes::Bytes::from(vec![b'x'; 128]);
@@ -257,7 +270,7 @@ async fn destinations(addr: SocketAddr, dests: usize, producers: usize, total: u
     let per_dest = total / dests as u64;
     let mut consumers = Vec::new();
     for d in 0..dests {
-        let c = Client::connect(addr, opts()).await.unwrap();
+        let c = connect(addr, opts()).await.unwrap();
         let sub = c
             .subscribe(&format!("/queue/{prefix}-{d}"), AckMode::Auto)
             .await
@@ -277,7 +290,7 @@ async fn destinations(addr: SocketAddr, dests: usize, producers: usize, total: u
     for p in 0..producers {
         let prefix = prefix.clone();
         set.spawn(async move {
-            let c = Client::connect(addr, opts()).await.unwrap();
+            let c = connect(addr, opts()).await.unwrap();
             for i in 0..per_producer {
                 let d = (p as u64 * per_producer + i) % dests as u64;
                 c.send(OutgoingMessage::new(format!("/queue/{prefix}-{d}")).body("x".repeat(128)))
@@ -339,11 +352,7 @@ fn rss_mb() -> f64 {
 async fn idle(addr: SocketAddr, clients: usize, ms: u32, hold: Duration) {
     let mut set = JoinSet::new();
     for _ in 0..clients {
-        set.spawn(async move {
-            Client::connect(addr, opts().heartbeat(ms, ms))
-                .await
-                .unwrap()
-        });
+        set.spawn(async move { connect(addr, opts().heartbeat(ms, ms)).await.unwrap() });
     }
     let cs: Vec<Client> = set.join_all().await;
     // The rate actually agreed: each direction uses the larger of the two
@@ -384,7 +393,7 @@ async fn idle(addr: SocketAddr, clients: usize, ms: u32, hold: Duration) {
 /// shows how much the broker buffers when consumers fall behind.
 async fn slow_consumer(addr: SocketAddr, rate_per_sec: u64, run: Duration, ack: AckMode) {
     let dest = format!("/queue/{}", unique("slow"));
-    let c = Client::connect(addr, opts()).await.unwrap();
+    let c = connect(addr, opts()).await.unwrap();
     let mut sub = c.subscribe(&dest, ack).await.unwrap();
     let rss0 = rss_mb();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -392,7 +401,7 @@ async fn slow_consumer(addr: SocketAddr, rate_per_sec: u64, run: Duration, ack: 
     let producer = {
         let (stop, sent, dest) = (stop.clone(), sent.clone(), dest.clone());
         tokio::spawn(async move {
-            let p = Client::connect(addr, opts()).await.unwrap();
+            let p = connect(addr, opts()).await.unwrap();
             let body = bytes::Bytes::from(vec![b'x'; 1024]);
             while !stop.load(Ordering::Relaxed) {
                 p.send(OutgoingMessage::new(&dest).body(body.clone()))
@@ -444,7 +453,7 @@ async fn fanout(addr: SocketAddr, subscribers: usize, messages: u64, window: usi
     let mut set = JoinSet::new();
     let mut subs = Vec::new();
     for _ in 0..subscribers {
-        let c = Client::connect(addr, opts()).await.unwrap();
+        let c = connect(addr, opts()).await.unwrap();
         let sub = c.subscribe(&dest, AckMode::Auto).await.unwrap();
         subs.push((c, sub));
     }
@@ -461,7 +470,7 @@ async fn fanout(addr: SocketAddr, subscribers: usize, messages: u64, window: usi
             c.disconnect().await.ok();
         });
     }
-    let p = Client::connect(addr, opts()).await.unwrap();
+    let p = connect(addr, opts()).await.unwrap();
     let start = Instant::now();
     let publish = || {
         let t = epoch.elapsed().as_nanos() as u64;
@@ -498,7 +507,7 @@ async fn connections(addr: SocketAddr, clients: usize, rounds: usize) {
     let start = Instant::now();
     let mut set = JoinSet::new();
     for _ in 0..clients {
-        set.spawn(async move { Client::connect(addr, opts()).await });
+        set.spawn(async move { connect(addr, opts()).await });
     }
     let mut cs = Vec::new();
     let mut failed = 0;
@@ -553,7 +562,7 @@ async fn connections(addr: SocketAddr, clients: usize, rounds: usize) {
 
 /// Sequential round trip latency on a single connection.
 async fn rtt(addr: SocketAddr, rounds: usize) {
-    let c = Client::connect(addr, opts()).await.unwrap();
+    let c = connect(addr, opts()).await.unwrap();
     let dest = format!("/queue/{}", unique("rtt"));
     let mut sub = c.subscribe(&dest, AckMode::Auto).await.unwrap();
     let mut lat = Latencies::default();
@@ -578,9 +587,9 @@ async fn rtt(addr: SocketAddr, rounds: usize) {
 /// time, so a producer that falls behind cannot hide its backlog from p99.
 async fn paced(addr: SocketAddr, per_second: u64) {
     let dest = format!("/queue/{}", unique("paced"));
-    let consumer = Client::connect(addr, opts()).await.unwrap();
+    let consumer = connect(addr, opts()).await.unwrap();
     let mut sub = consumer.subscribe(&dest, AckMode::Auto).await.unwrap();
-    let producer = Client::connect(addr, opts()).await.unwrap();
+    let producer = connect(addr, opts()).await.unwrap();
     let start = Instant::now() + Duration::from_millis(10);
     let total = per_second * 3;
     let receive = tokio::spawn(async move {
@@ -639,6 +648,24 @@ async fn target(args: &mut Vec<String>) -> SocketAddr {
     CONNECT
         .set((host, login.map(|l| (l, passcode.unwrap_or_default()))))
         .unwrap();
+    let use_ws = if let Some(i) = args.iter().position(|a| a == "--ws") {
+        args.remove(i);
+        true
+    } else {
+        false
+    };
+    let ws_path = take_flag(args, "--ws-path");
+    #[cfg(feature = "ws")]
+    if use_ws || ws_path.is_some() {
+        WS_PATH
+            .set(ws_path.unwrap_or_else(|| "/stomp".into()))
+            .unwrap();
+    }
+    #[cfg(not(feature = "ws"))]
+    assert!(
+        !(use_ws || ws_path.is_some()),
+        "--ws requires the `ws` Cargo feature"
+    );
     if let Some(pid) = take_flag(args, "--server-pid") {
         MEASURED.set(pid).unwrap();
     }
@@ -655,7 +682,8 @@ async fn main() {
     let all = args.is_empty();
     let want = |s: &str| all || args.iter().any(|a| a == s);
     println!(
-        "kyu load test against {addr} ({} worker threads)",
+        "kyu load test ({}) against {addr} ({} worker threads)",
+        WS_PATH.get().map_or("TCP", |_| "WebSocket"),
         std::thread::available_parallelism().unwrap()
     );
 

@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::{FutureExt, SinkExt, StreamExt};
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpSocket, TcpStream, ToSocketAddrs};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpSocket, ToSocketAddrs};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::codec::Framed;
 
@@ -126,6 +126,17 @@ impl Server {
             let broker = self.broker.clone();
             let config = self.config.clone();
             tokio::spawn(async move {
+                #[cfg(feature = "ws")]
+                match crate::ws::is_websocket_upgrade(&stream).await {
+                    Ok(true) => {
+                        if let Ok(ws) = crate::ws::accept(stream).await {
+                            Session::run(ws, broker, config).await;
+                        }
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(_) => return,
+                }
                 Session::run(stream, broker, config).await;
             });
         }
@@ -244,16 +255,18 @@ enum Encoded {
     Vectored { body: Bytes, bytes: usize },
 }
 
-/// Encodes one MESSAGE frame directly into `dst`. Large bodies are returned
-/// for zero-copy vectored writing instead of being copied into `dst`.
+/// Encodes one MESSAGE frame directly into `dst`. When `vectored` is true,
+/// large bodies are returned for zero-copy vectored writing instead of being
+/// copied into `dst`.
 fn encode_delivery(
     prefix: &[u8],
     ack: Option<(usize, u64)>,
     msg: &StoredMessage,
     dst: &mut BytesMut,
+    vectored: bool,
 ) -> Encoded {
     let before = dst.len();
-    if msg.body.len() >= LARGE_BODY {
+    if vectored && msg.body.len() >= LARGE_BODY {
         dst.reserve(prefix.len() + msg.head.len() + 48);
         dst.put_slice(prefix);
         put_ack(dst, ack);
@@ -577,7 +590,7 @@ impl Remaining {
         };
     }
 
-    fn encode_next(&mut self, dst: &mut BytesMut) -> Option<Encoded> {
+    fn encode_next(&mut self, dst: &mut BytesMut, vectored: bool) -> Option<Encoded> {
         match self {
             Self::Empty => None,
             Self::Individual { first, rest } => {
@@ -589,7 +602,7 @@ impl Remaining {
                 if rest.len() == 0 {
                     *self = Self::Empty;
                 }
-                Some(encode_delivery(&d.prefix, d.ack, &d.msg, dst))
+                Some(encode_delivery(&d.prefix, d.ack, &d.msg, dst, vectored))
             }
             Self::Broadcast {
                 prefix,
@@ -597,7 +610,7 @@ impl Remaining {
                 next,
             } => {
                 // Borrow directly without cloning prefix or Arc<StoredMessage>.
-                let encoded = encode_delivery(prefix, None, &messages[*next], dst);
+                let encoded = encode_delivery(prefix, None, &messages[*next], dst, vectored);
                 *next += 1;
                 if *next == messages.len() {
                     *self = Self::Empty;
@@ -628,13 +641,13 @@ impl DeliveryRx {
         true
     }
 
-    fn try_encode_next(&mut self, dst: &mut BytesMut) -> Option<Encoded> {
-        if let Some(e) = self.pending.encode_next(dst) {
+    fn try_encode_next(&mut self, dst: &mut BytesMut, vectored: bool) -> Option<Encoded> {
+        if let Some(e) = self.pending.encode_next(dst, vectored) {
             return Some(e);
         }
         let batch = self.rx.try_recv().ok()?;
         self.pending.load(batch);
-        self.pending.encode_next(dst)
+        self.pending.encode_next(dst, vectored)
     }
 
     /// Upper bound on queued frames, including frames being written. Taking
@@ -1372,7 +1385,7 @@ fn required<'a>(frame: &'a Frame, name: &str) -> Result<&'a str, Fatal> {
     })
 }
 
-type Conn = Framed<Activity<TcpStream>, StompCodec>;
+type Conn<S> = Framed<Activity<S>, StompCodec>;
 
 static NEXT_CONN: AtomicU64 = AtomicU64::new(0);
 
@@ -1426,8 +1439,12 @@ impl Session {
         (session, rx)
     }
 
-    async fn run(stream: TcpStream, broker: Arc<Broker>, config: Arc<ServerConfig>) {
-        let mut conn: Conn = Framed::new(
+    async fn run<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: S,
+        broker: Arc<Broker>,
+        config: Arc<ServerConfig>,
+    ) {
+        let mut conn: Conn<S> = Framed::new(
             Activity::new(stream),
             StompCodec::with_limits(config.limits),
         );
@@ -1496,9 +1513,9 @@ impl Session {
     /// before any other command, receipt, error or close.
     ///
     /// Returns `Some(outcome)` when the connection should end.
-    async fn burst(
+    async fn burst<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
-        conn: &mut Conn,
+        conn: &mut Conn<S>,
         rx: &mut DeliveryRx,
         hb: &mut Heartbeats,
         first: Option<Result<Item, CodecError>>,
@@ -1532,10 +1549,10 @@ impl Session {
 
     /// Handles one frame, then writes its RECEIPT if it asked for one.
     /// Returns `Some(outcome)` when the connection should end.
-    async fn on_frame(
+    async fn on_frame<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         frame: Frame,
-        conn: &mut Conn,
+        conn: &mut Conn<S>,
         rx: &mut DeliveryRx,
         hb: &mut Heartbeats,
     ) -> Option<Result<(), Fatal>> {
@@ -1581,18 +1598,18 @@ impl Session {
 
     /// Applies batched ops, then writes every delivery queued so far.
     /// Returns `Some(outcome)` if a batched op failed or the socket broke.
-    async fn write_pending(
+    async fn write_pending<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
-        conn: &mut Conn,
+        conn: &mut Conn<S>,
         rx: &mut DeliveryRx,
         hb: &mut Heartbeats,
     ) -> Option<Result<(), Fatal>> {
         self.write_pending_inner(conn, rx, hb, true).await
     }
 
-    async fn write_pending_inner(
+    async fn write_pending_inner<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
-        conn: &mut Conn,
+        conn: &mut Conn<S>,
         rx: &mut DeliveryRx,
         hb: &mut Heartbeats,
         flush_final: bool,
@@ -1798,8 +1815,8 @@ type Heartbeating = (Option<Duration>, Option<Duration>);
 
 /// Reads and validates the CONNECT frame. Returns the negotiated
 /// (outgoing, incoming) heart-beats, or `None` if the peer went away.
-async fn accept_connect(
-    conn: &mut Conn,
+async fn accept_connect<S: AsyncRead + Unpin>(
+    conn: &mut Conn<S>,
     config: &ServerConfig,
 ) -> Result<Option<Heartbeating>, Fatal> {
     loop {
@@ -1874,7 +1891,10 @@ enum Flush {
 
 /// Writes `conn.write_buffer()`, `body`, and a trailing NULL byte in vectored
 /// I/O calls without copying `body` into the write buffer.
-async fn write_vectored_frame(conn: &mut Conn, body: &[u8]) -> io::Result<()> {
+async fn write_vectored_frame<S: AsyncWrite + Unpin>(
+    conn: &mut Conn<S>,
+    body: &[u8],
+) -> io::Result<()> {
     let nul = [0u8; 1];
     let mut head = std::mem::take(conn.write_buffer_mut());
     let mut slices = [
@@ -1904,8 +1924,8 @@ async fn write_vectored_frame(conn: &mut Conn, body: &[u8]) -> io::Result<()> {
 
 /// Bound each drain by a snapshot of outstanding deliveries, so concurrent
 /// publishers cannot extend it indefinitely. Receipts follow the queued prefix.
-async fn flush_queued(
-    conn: &mut Conn,
+async fn flush_queued<S: AsyncWrite + Unpin>(
+    conn: &mut Conn<S>,
     rx: &mut DeliveryRx,
     mode: Flush,
 ) -> Result<usize, CodecError> {
@@ -1916,12 +1936,13 @@ async fn flush_queued(
     if pending == 0 && rx.pending.is_empty() {
         return Ok(0);
     }
+    let vectored = conn.get_ref().is_write_vectored();
     let mut total = 0;
     loop {
         let mut n = 0;
         let mut bytes = 0;
         while n < BATCH && bytes < BYTES && total + n < pending {
-            let Some(encoded) = rx.try_encode_next(conn.write_buffer_mut()) else {
+            let Some(encoded) = rx.try_encode_next(conn.write_buffer_mut(), vectored) else {
                 break;
             };
             n += 1;
@@ -1962,7 +1983,7 @@ async fn wait_for_space(broker: &Broker, throttle: Option<&Throttle>) {
     let _ = tokio::time::timeout(Duration::from_millis(100), notified).await;
 }
 
-async fn close_with_error(mut conn: Conn, fatal: Fatal) {
+async fn close_with_error<S: AsyncRead + AsyncWrite + Unpin>(mut conn: Conn<S>, fatal: Fatal) {
     let mut frame = Frame::new(Command::Error).with_header("message", fatal.message);
     frame.headers.extend(fatal.extra);
     if let Some(detail) = fatal.detail {
@@ -1976,7 +1997,7 @@ async fn close_with_error(mut conn: Conn, fatal: Fatal) {
 
 /// Closes our side, then briefly drains the socket so the peer gets our last
 /// frame rather than a reset.
-async fn linger_close(conn: Conn) {
+async fn linger_close<S: AsyncRead + AsyncWrite + Unpin>(conn: Conn<S>) {
     let mut stream = conn.into_inner().inner;
     let _ = stream.shutdown().await;
     let mut buf = [0u8; 4096];

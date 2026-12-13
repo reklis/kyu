@@ -13,6 +13,7 @@ mimalloc = { version = "0.1.52", optional = true }
 smallvec = "1.16.6"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
+tokio-tungstenite = { version = "0.28", optional = true }
 tokio-util = { version = "0.7.20", features = ["codec"] }
 
 [dev-dependencies]
@@ -31,5 +32,6 @@ inherits = "release"
 debug = true
 
 [features]
-default = ["mimalloc"]
+default = ["mimalloc", "ws"]
 mimalloc = ["dep:mimalloc"]
+ws = ["dep:tokio-tungstenite"]

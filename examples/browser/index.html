@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>kyu STOMP over WebSocket</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 42rem; margin: 2rem auto; padding: 0 1rem; }
+    .row { display: flex; gap: 0.5rem; margin: 0.5rem 0; }
+    input { flex: 1; padding: 0.4rem; }
+    button { padding: 0.4rem 0.9rem; }
+    pre { background: #111; color: #eee; padding: 1rem; min-height: 12rem; overflow: auto; }
+  </style>
+</head>
+<body>
+  <h1>kyu STOMP over WebSocket</h1>
+  <div class="row">
+    <input id="url" value="ws://127.0.0.1:61613/stomp" aria-label="Broker URL">
+    <input id="dest" value="/topic/chat" aria-label="Destination">
+    <button id="connect">Connect</button>
+  </div>
+  <div class="row">
+    <input id="body" value="hello from browser" aria-label="Message body">
+    <button id="send" disabled>Send</button>
+  </div>
+  <pre id="log"></pre>
+
+  <script type="module">
+    import { Client } from 'https://esm.sh/@stomp/stompjs@7';
+
+    const $ = (id) => document.getElementById(id);
+    const log = (line) => { $('log').textContent += `${line}\n`; };
+    let client = null;
+
+    $('connect').onclick = () => {
+      if (client) {
+        client.deactivate();
+        client = null;
+        $('connect').textContent = 'Connect';
+        $('send').disabled = true;
+        return;
+      }
+      const dest = $('dest').value;
+      client = new Client({
+        brokerURL: $('url').value,
+        connectHeaders: { host: 'localhost' },
+        heartbeatIncoming: 10000,
+        heartbeatOutgoing: 10000,
+        onConnect: (frame) => {
+          log(`connected to ${frame.headers.server}`);
+          $('connect').textContent = 'Disconnect';
+          $('send').disabled = false;
+          client.subscribe(dest, (msg) => log(`<- [${dest}] ${msg.body}`));
+        },
+        onStompError: (frame) => log(`error: ${frame.headers.message}`),
+        onWebSocketClose: () => log('closed'),
+      });
+      client.activate();
+    };
+
+    $('send').onclick = () => {
+      const dest = $('dest').value;
+      const body = $('body').value;
+      client.publish({ destination: dest, body });
+      log(`-> [${dest}] ${body}`);
+    };
+  </script>
+</body>
+</html>

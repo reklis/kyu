@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{FutureExt, SinkExt, StreamExt};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::codec::Framed;
@@ -252,7 +252,7 @@ pub struct Client {
     subscription_buffer: usize,
 }
 
-type Conn = Framed<Activity<TcpStream>, StompCodec>;
+type Conn<S> = Framed<Activity<S>, StompCodec>;
 
 /// Locks the state shared between a client and its I/O task. The state stays
 /// consistent even if a holder panicked, so a poisoned lock is taken over.
@@ -287,7 +287,7 @@ impl ConnectOptions {
 }
 
 /// The next frame, skipping heart-beats.
-async fn next_frame(conn: &mut Conn) -> Result<Frame, Error> {
+async fn next_frame<S: AsyncRead + Unpin>(conn: &mut Conn<S>) -> Result<Frame, Error> {
     loop {
         match conn.next().await {
             Some(Ok(Item::Heartbeat)) => {}
@@ -335,7 +335,28 @@ impl Client {
     ) -> Result<Client, Error> {
         let stream = TcpStream::connect(addr).await?;
         let _ = stream.set_nodelay(true);
-        let mut conn: Conn = Framed::new(Activity::new(stream), StompCodec::new());
+        Self::connect_stream(stream, options).await
+    }
+
+    /// Connects over a WebSocket (`ws://host:port/path`) and performs the
+    /// STOMP 1.2 handshake.
+    ///
+    /// # Errors
+    /// WebSocket handshake or I/O errors, an ERROR reply, a server that does
+    /// not speak STOMP 1.2, or a malformed CONNECTED frame.
+    #[cfg(feature = "ws")]
+    pub async fn connect_ws(url: &str, options: ConnectOptions) -> Result<Client, Error> {
+        let stream = crate::ws::connect(url)
+            .await
+            .map_err(|e| Error::Io(e.to_string()))?;
+        Self::connect_stream(stream, options).await
+    }
+
+    async fn connect_stream<S>(stream: S, options: ConnectOptions) -> Result<Client, Error>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let mut conn: Conn<S> = Framed::new(Activity::new(stream), StompCodec::new());
         conn.set_backpressure_boundary(64 * 1024);
 
         conn.send(options.connect_frame()).await?;
@@ -599,8 +620,8 @@ fn server_error(frame: Frame) -> Error {
 
 /// Owns the socket: writes outgoing frames, routes incoming ones, and keeps
 /// heart-beats flowing in both directions.
-struct IoTask {
-    conn: Conn,
+struct IoTask<S> {
+    conn: Conn<S>,
     shared: Arc<Mutex<Shared>>,
     is_closed: Arc<AtomicBool>,
     out: mpsc::UnboundedReceiver<Outgoing>,
@@ -610,7 +631,7 @@ struct IoTask {
     write_waiters: Vec<oneshot::Sender<Result<(), Error>>>,
 }
 
-impl IoTask {
+impl<S: AsyncRead + AsyncWrite + Unpin> IoTask<S> {
     async fn run(mut self, closed_tx: watch::Sender<Option<Error>>) {
         let reason = self.event_loop().await;
         {

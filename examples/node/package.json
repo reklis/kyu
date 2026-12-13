@@ -5,7 +5,8 @@
   "type": "module",
   "license": "GPL-3.0-or-later",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "ws": "node websocket.js"
   },
   "dependencies": {
     "@stomp/stompjs": "^7.5.0",

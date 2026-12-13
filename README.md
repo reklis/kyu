@@ -4,8 +4,9 @@ A [STOMP 1.2](https://stomp.github.io/stomp-specification-1.2.html) client and
 server (message broker) in Rust, built on tokio.
 
 - **Spec compliant**: frame format and escaping, `content-length` and binary
-  bodies, heart-beating, version negotiation, receipts, transactions and all
-  three ack modes. Covered by 186 integration tests.
+  bodies, heart-beating, version negotiation, receipts, transactions, all
+  three ack modes, and STOMP over WebSocket (`ws://`) on the same port.
+  Covered by 193 integration tests.
 - **Measured performance**: in 0.2.0, broker user CPU dropped 14.5%, peak RSS
   dropped 20% on the core suite, 10,000-client round-trip throughput rose 30.5%
   (p50 latency −48%), and pipelined topic broadcasts used 52% less CPU time
@@ -180,13 +181,17 @@ if let Some(msg) = sub.recv().await {
 client.disconnect().await?;
 ```
 
-The client works with any STOMP 1.2 broker.
+The client works with any STOMP 1.2 broker. With the default `ws` feature
+enabled, `Client::connect_ws("ws://127.0.0.1:61613/stomp", ConnectOptions::new("localhost"))`
+connects over WebSocket, and the server auto-detects WebSocket upgrades on the
+same listening port (negotiating `v12.stomp` or `stomp` subprotocols).
 
 ### Other languages
 
-kyu works with standard STOMP 1.2 clients. [`examples/`](examples/) has
-Node.js, Python and Ruby examples using each language's usual STOMP library;
-`devbox run examples` runs all three against a fresh server.
+kyu works with standard STOMP 1.2 clients over both TCP and WebSocket.
+[`examples/`](examples/) has browser (HTML), Node.js (WebSocket and TCP),
+Python, and Ruby examples using each language's usual STOMP library;
+`devbox run examples` runs the CLI examples against a fresh server.
 
 ## Performance
 
