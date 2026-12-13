@@ -6,8 +6,23 @@ change the public API.
 
 ## Unreleased
 
+## 0.2.0 (2026-12-13)
+
 ### Performance
 
+- Encode deliveries directly into the socket write buffer with zero-clone
+  borrowing of shared broadcast bursts and a 64 KiB write backpressure boundary
+  on both server and client.
+- Use zero-copy `write_vectored` for large payloads (`>= 4 KiB`), avoiding
+  copying large bodies into per-connection write buffers.
+- Encode `RECEIPT` frames directly into the write buffer and coalesce them with
+  pending deliveries into a single `write()` syscall.
+- Batch deliveries across multiple connections during multi-op shard bursts
+  (bypassed on single-op locks), skip `ack_index` maintenance for single-subscription
+  connections, and reuse a 4 KiB header slab for active producers.
+- Optimize the STOMP codec with a single per-frame escape scan, `memchr2`
+  header scanning, single-pass `content-length` parsing, a 256-byte escape
+  lookup table, and thin LTO / single-CGU release builds.
 - Share bursts of up to 64 consecutive messages for the same topic across
   auto-ack subscribers with enough writer capacity. Keep individual delivery
   for short runs, explicit acknowledgements, multiple subscriptions to the

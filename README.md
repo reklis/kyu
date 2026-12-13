@@ -6,8 +6,9 @@ server (message broker) in Rust, built on tokio.
 - **Spec compliant**: frame format and escaping, `content-length` and binary
   bodies, heart-beating, version negotiation, receipts, transactions and all
   three ack modes. Covered by 186 integration tests.
-- **Measured performance**: in a pipelined topic broadcast benchmark, the
-  development build used 52% less broker CPU time and 24% less peak memory
+- **Measured performance**: in 0.2.0, broker user CPU dropped 14.5%, peak RSS
+  dropped 20% on the core suite, 10,000-client round-trip throughput rose 30.5%
+  (p50 latency −48%), and pipelined topic broadcasts used 52% less CPU time
   than 0.1.3. See [results and tradeoffs](#performance).
 - **Bounded memory**: per-subscription prefetch, per-connection write limits,
   producer throttling when a queue is full, and bounded topic buffers.
@@ -23,7 +24,7 @@ kyu deploys as a single container: the `kyu-server` binary on a
 Pre-built images are published to GitHub Container Registry on every push
 (`.github/workflows/docker.yml`) after passing the container health check:
 
-- `ghcr.io/reklis/kyu:0.1.3` / `ghcr.io/reklis/kyu:0.1` — release versions (recommended for production)
+- `ghcr.io/reklis/kyu:0.2.0` / `ghcr.io/reklis/kyu:0.2` — release versions (recommended for production)
 - `ghcr.io/reklis/kyu:latest` — default branch
 - `ghcr.io/reklis/kyu:<branch>` / `ghcr.io/reklis/kyu:sha-<commit>` — branch and commit builds
 
@@ -31,7 +32,7 @@ Pre-built images are published to GitHub Container Registry on every push
 # Run the latest release from GHCR
 docker run -d --name kyu --restart unless-stopped \
   -p 61613:61613 \
-  ghcr.io/reklis/kyu:0.1.3
+  ghcr.io/reklis/kyu:0.2.0
 
 # With authentication and custom heart-beats (ms)
 docker run -d --name kyu --restart unless-stopped \
@@ -39,7 +40,7 @@ docker run -d --name kyu --restart unless-stopped \
   -e KYU_LOGIN=app \
   -e KYU_PASSCODE=secret \
   -e KYU_HEARTBEAT=10000,10000 \
-  ghcr.io/reklis/kyu:0.1.3
+  ghcr.io/reklis/kyu:0.2.0
 
 # Or build locally
 docker build -t kyu .
@@ -58,7 +59,7 @@ docker build -t kyu .
 ```yaml
 services:
   kyu:
-    image: ghcr.io/reklis/kyu:0.1.3
+    image: ghcr.io/reklis/kyu:0.2.0
     restart: unless-stopped
     ports:
       - "61613:61613"
@@ -94,7 +95,7 @@ spec:
     spec:
       containers:
         - name: kyu
-          image: ghcr.io/reklis/kyu:0.1.3
+          image: ghcr.io/reklis/kyu:0.2.0
           ports:
             - containerPort: 61613
               name: stomp
@@ -189,9 +190,9 @@ Node.js, Python and Ruby examples using each language's usual STOMP library;
 
 ## Performance
 
-### Delivery encoding, receipt coalescing and codec optimizations (unreleased)
+### Delivery encoding, receipt coalescing and codec optimizations (0.2.0)
 
-Building on the topic-burst changes below, the development build adds:
+Building on the topic-burst changes below, 0.2.0 adds:
 
 - Direct delivery encoding into `Framed::write_buffer_mut()` with zero-clone
   borrowing of shared broadcast bursts and a 64 KiB write backpressure boundary
@@ -226,7 +227,7 @@ Throughput varied by workload in the core suite (`pipeline 4 pairs` +4.1%,
 +2.9%, while 1 MiB `queue 1×1` was within noise / slightly lower at 3.7–3.9k/s
 vs 4.0k/s).
 
-### Topic bursts (unreleased)
+### Topic bursts (0.2.0)
 
 The broker groups consecutive SENDs to the same topic into batches of up to
 64 messages, without waiting for more sends. For batches of four or more,
