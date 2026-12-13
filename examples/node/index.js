@@ -1,20 +1,20 @@
-// Sends a message to a kyu queue and receives it back, acknowledging it.
+// Sends a message to a kyu queue over WebSocket and receives it back,
+// acknowledging it.
 //
 //   npm install && npm start
 //
 // Env: KYU_ADDR (default 127.0.0.1:61613), KYU_LOGIN / KYU_PASSCODE.
+// Requires Node.js 22+ (built-in WebSocket).
 
 import { Client } from '@stomp/stompjs';
-import { TCPWrapper } from '@stomp/tcp-wrapper';
 
-const [host, port] = (process.env.KYU_ADDR ?? '127.0.0.1:61613').split(':');
+const addr = process.env.KYU_ADDR ?? '127.0.0.1:61613';
 const queue = '/queue/kyu-example-node';
 
 const client = new Client({
-  // @stomp/stompjs speaks WebSocket by default; this wrapper gives it TCP.
-  webSocketFactory: () => new TCPWrapper(host, Number(port)),
+  brokerURL: `ws://${addr}/stomp`,
   connectHeaders: {
-    host: 'localhost', // required by STOMP 1.2 (normally taken from a WebSocket URL)
+    host: 'localhost', // required by STOMP 1.2
     ...(process.env.KYU_LOGIN && {
       login: process.env.KYU_LOGIN,
       passcode: process.env.KYU_PASSCODE ?? '',

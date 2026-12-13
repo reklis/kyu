@@ -189,11 +189,41 @@ same listening port (negotiating `v12.stomp` or `stomp` subprotocols).
 ### Other languages
 
 kyu works with standard STOMP 1.2 clients over both TCP and WebSocket.
-[`examples/`](examples/) has browser (HTML), Node.js (WebSocket and TCP),
+[`examples/`](examples/) has browser (HTML), Node.js (WebSocket),
 Python, and Ruby examples using each language's usual STOMP library;
 `devbox run examples` runs the CLI examples against a fresh server.
 
 ## Performance
+
+### WebSocket transport (unreleased)
+
+STOMP 1.2 over WebSocket (`ws://`) is auto-detected on the main listening port
+and uses the same codec, session loop, and broker shards as plain TCP. Single
+side-by-side runs of `examples/loadtest.rs` (TCP vs `--ws`) on the Ryzen AI 9
+HX 370 with the broker pinned to CPUs 0–3 and the load generator on CPUs 4–7:
+
+| Scenario | TCP | WebSocket (`ws://`) |
+|---|---:|---:|
+| Sequential RTT (p50 / p99) | 29.0k/s (33.6 / 43.7 µs) | 33.0k/s (29.7 / 40.3 µs) |
+| Queue 1×1, 128 B | 126.7k/s | 122.5k/s |
+| Queue 4×4, 128 B | 465.0k/s | 447.8k/s |
+| Queue 16×16, 128 B | 620.0k/s | 450.4k/s |
+| Queue 4×4, 16 KiB | 5,898 MB/s | 3,663 MB/s |
+| Queue 1×1, 1 MiB | 4,386 MB/s | 2,779 MB/s |
+| Pipeline 4 independent queues | 4.04M/s | 3.65M/s |
+| Topic fanout 1P → 100 subs (pipelined) | 5.12M/s | 4.63M/s |
+| Topic fanout 1P → 1,000 subs (sequential) | 5.10M/s | 3.50M/s |
+| 10,000 clients: connect (0 failed) | 120.6 ms (82.9k/s) | 1.50 s (6.7k/s) |
+| 10,000 clients: round trips (p50) | 252.8k/s (3.65 ms) | 62.0k/s (19.8 ms) |
+
+To run the WebSocket load test yourself (against kyu or any STOMP-over-WebSocket
+broker such as RabbitMQ Web-STOMP):
+
+```sh
+cargo run --release --example loadtest -- --ws rtt queue pipeline fanout fanout-pipeline connections
+# External broker with a custom path (e.g., RabbitMQ Web-STOMP):
+cargo run --release --example loadtest -- --addr 127.0.0.1:15674 --ws --ws-path /ws --host / --login guest --passcode guest
+```
 
 ### Delivery encoding, receipt coalescing and codec optimizations (0.2.0)
 

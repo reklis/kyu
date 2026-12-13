@@ -7,11 +7,10 @@ message to a queue (asking the broker for a receipt), receive it with a
 
 | Language | Library | Run |
 |---|---|---|
-| Node.js (WebSocket) | [`@stomp/stompjs`](https://github.com/stomp-js/stompjs) (built-in `WebSocket`) | `cd node && npm install && npm run ws` |
-| Node.js (TCP) | [`@stomp/stompjs`](https://github.com/stomp-js/stompjs) + [`@stomp/tcp-wrapper`](https://github.com/stomp-js/tcp-wrapper) | `cd node && npm install && npm start` |
+| Node.js (WebSocket) | [`@stomp/stompjs`](https://github.com/stomp-js/stompjs) | `cd node && npm install && npm start` |
 | Browser (WebSocket) | [`@stomp/stompjs`](https://github.com/stomp-js/stompjs) | Open `browser/index.html` while `kyu-server` is running |
-| Python | [`stomp.py`](https://github.com/jasonrbriggs/stomp.py) | `cd python && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python example.py` |
-| Ruby | [`stomp`](https://github.com/stompgem/stomp) | `cd ruby && bundle install && bundle exec ruby example.rb` |
+| Python (TCP) | [`stomp.py`](https://github.com/jasonrbriggs/stomp.py) | `cd python && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python example.py` |
+| Ruby (TCP) | [`stomp`](https://github.com/stompgem/stomp) | `cd ruby && bundle install && bundle exec ruby example.rb` |
 
 All of them read `KYU_ADDR` (default `127.0.0.1:61613`) and, if the broker
 requires credentials, `KYU_LOGIN` / `KYU_PASSCODE`. Start a broker first, for
@@ -32,9 +31,8 @@ devbox run examples
 Each library needs one setting to talk STOMP 1.2 over plain TCP:
 
 - **`@stomp/stompjs`** connects directly to kyu over WebSocket (`ws://host:port/stomp`)
-  using the built-in browser or Node.js 22+ `WebSocket` (no wrapper needed), or
-  over plain TCP with `@stomp/tcp-wrapper`. Pass `connectHeaders: { host: 'localhost' }`
-  since STOMP 1.2 requires a `host` header.
+  using the built-in browser or Node.js 22+ `WebSocket`. Pass
+  `connectHeaders: { host: 'localhost' }` since STOMP 1.2 requires a `host` header.
 - **`stomp.py`**: use `stomp.Connection12`. Plain `stomp.Connection` speaks
   STOMP 1.1, which kyu rejects (it supports 1.2 only).
 - **`stomp` gem** defaults to STOMP 1.0, so the example sends
