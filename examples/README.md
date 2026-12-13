@@ -9,6 +9,7 @@ message to a queue (asking the broker for a receipt), receive it with a
 |---|---|---|
 | Node.js (WebSocket) | [`@stomp/stompjs`](https://github.com/stomp-js/stompjs) | `cd node && npm install && npm start` |
 | Browser (WebSocket) | [`@stomp/stompjs`](https://github.com/stomp-js/stompjs) | Open `browser/index.html`, or run Playwright tests: `cd browser && npm install && npm test` |
+| SvelteKit Chat (WebSocket) | SvelteKit 3 + Svelte 5 + [`@stomp/stompjs`](https://github.com/stomp-js/stompjs) | `cd sveltekit-chat && npm install && npm run dev` |
 | Python (TCP) | [`stomp.py`](https://github.com/jasonrbriggs/stomp.py) | `cd python && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python example.py` |
 | Ruby (TCP) | [`stomp`](https://github.com/stompgem/stomp) | `cd ruby && bundle install && bundle exec ruby example.rb` |
 

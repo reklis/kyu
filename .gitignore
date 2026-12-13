@@ -4,6 +4,9 @@
 /examples/browser/node_modules
 /examples/browser/test-results
 /examples/browser/playwright-report
+/examples/sveltekit-chat/node_modules
+/examples/sveltekit-chat/.svelte-kit
+/examples/sveltekit-chat/build
 /examples/node/node_modules
 /examples/python/.venv
 /examples/ruby/vendor
